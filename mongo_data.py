@@ -43,6 +43,13 @@ SPEC = {
 					"body": "Subset: chỉ nhúng 10 review mới nhất vào Product, phần còn lại để collection Reviews riêng (giảm RAM working set). Bucket: gom 60 điểm IoT/phút vào 1 document thay vì 60 document rời (giảm mạnh dung lượng index).",
 					"takeaway": "Bucket Pattern cực mạnh cho Time-series/IoT; Subset Pattern giữ working set vừa RAM.",
 				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không Embed toàn bộ dữ liệu liên quan vào 1 Document cho khỏi Join?",
+					"body": "BSON giới hạn cứng 16MB; mảng tăng mãi gây document relocation/fragmentation trên đĩa, kéo cả cục nặng vào WiredTiger RAM cache và tranh chấp write lock trên cùng 1 document.",
+					"fact": "Ngoại lệ: Dữ liệu cố định đọc chung 100% (vd: Order + 5 OrderItems) vẫn nên Embed.",
+					"takeaway": "Embed khi 1-ít có giới hạn; tách Reference + Subset/Bucket khi tăng trưởng không giới hạn.",
+				},
 			],
 		},
 		{
@@ -112,6 +119,13 @@ SPEC = {
 					),
 					"code": "db.orders.insertOne({ total: 500 }, { writeConcern: { w: 'majority', j: true } })",
 				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không giữ `w: 1` mãi cho nhanh mà phải chịu chậm `w: 'majority'`?",
+					"body": "Với `w: 1`, Primary ghi xong báo OK trước khi Secondary kịp kéo Oplog. Nếu Primary sập lúc đó, Secondary lên Primary mới -> khi Primary cũ sống lại, dữ liệu kia bị Rollback biến mất âm thầm!",
+					"fact": "Ngoại lệ: Clickstream/log không quá nhạy cảm có thể dùng `w: 1` để tối đa tốc độ ghi.",
+					"takeaway": "Dữ liệu tài chính/đơn hàng luôn dùng `w: 'majority'` + `readConcern: 'majority'`.",
+				},
 			],
 		},
 		{
@@ -131,6 +145,12 @@ SPEC = {
 					),
 					"code": "sh.shardCollection('app.events', { tenantId: 1, _id: 'hashed' })",
 					"takeaway": "Shard Key xấu (vd: createdAt) dồn 100% write vào 1 shard; query thiếu shard key gây Scatter-Gather toàn cụm.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không dùng `_id` hoặc `createdAt` làm Ranged Shard Key cho đơn giản?",
+					"body": "Vì giá trị tăng đơn điệu luôn rơi vào chunk lớn nhất ở đúng 1 shard cuối (Monotonic Hotspot), khiến 7 shard còn lại ngồi chơi còn 1 shard sập!",
+					"takeaway": "Dùng Hashed Shard Key hoặc Compound Key `{ tenantId: 1, _id: 'hashed' }` để phân tán write đều.",
 				},
 			],
 		},
