@@ -46,9 +46,14 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không Embed toàn bộ dữ liệu liên quan vào 1 Document cho khỏi Join?",
-					"body": "BSON giới hạn cứng 16MB; mảng tăng mãi gây document relocation/fragmentation trên đĩa, kéo cả cục nặng vào WiredTiger RAM cache và tranh chấp write lock trên cùng 1 document.",
-					"fact": "Ngoại lệ: Dữ liệu cố định đọc chung 100% (vd: Order + 5 OrderItems) vẫn nên Embed.",
-					"takeaway": "Embed khi 1-ít có giới hạn; tách Reference + Subset/Bucket khi tăng trưởng không giới hạn.",
+					"body": (
+						"1) Giới hạn cứng 16MB BSON: Mảng nhúng tăng vô hạn (vd: comments, log thiết bị, lịch sử giao dịch) sớm muộn sẽ đụng trần 16MB làm crash thao tác ghi.\n"
+						"2) Relocation & Fragmentation trên đĩa: Mỗi lần push thêm phần tử làm document phình to vượt chỗ cũ, WiredTiger phải cấp phát lại vùng nhớ mới và cập nhật lại toàn bộ Index trỏ tới nó.\n"
+						"3) Lãng phí WiredTiger RAM Cache: Đọc 1 field nhỏ (vd: tên sản phẩm) nhưng Mongo phải nạp nguyên cục document nặng hàng MB vào RAM cache, đẩy các document nóng khác ra ngoài.\n"
+						"4) Tranh chấp Write Lock: Mọi cập nhật vào comment/like đều tranh chấp lock trên CÙNG 1 document sản phẩm."
+					),
+					"fact": "Ngoại lệ: Dữ liệu con có số lượng nhỏ cố định (vd: Order + 1–20 OrderItems, User + 3 Addresses) và luôn đọc chung 100% thì Embed lại nhanh nhất vì chỉ tốn 1 disk seek.",
+					"takeaway": "Embed khi 1-ít có giới hạn và đọc chung; tách Reference + Subset/Bucket khi tăng trưởng không giới hạn.",
 				},
 			],
 		},
@@ -122,8 +127,12 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không giữ `w: 1` mãi cho nhanh mà phải chịu chậm `w: 'majority'`?",
-					"body": "Với `w: 1`, Primary ghi xong báo OK trước khi Secondary kịp kéo Oplog. Nếu Primary sập lúc đó, Secondary lên Primary mới -> khi Primary cũ sống lại, dữ liệu kia bị Rollback biến mất âm thầm!",
-					"fact": "Ngoại lệ: Clickstream/log không quá nhạy cảm có thể dùng `w: 1` để tối đa tốc độ ghi.",
+					"body": (
+						"1) Cơ chế bất đồng bộ của Oplog: Với `w: 1`, Primary ghi xong vào WiredTiger RAM/Journal là báo OK ngay cho client, TRƯỚC KHI các node Secondary kịp kéo bản ghi Oplog về.\n"
+						"2) Nguy cơ Rollback mất dữ liệu thật: Nếu Primary sập nguồn ngay lúc đó, một Secondary chưa có dữ liệu kia sẽ được bầu làm Primary mới (vì nó có đa số phiếu). Khi node cũ sống lại, nó phải tự ROLLBACK bỏ đi các bản ghi chưa từng được nhân bản sang đa số!\n"
+						"3) Dirty Read nếu thiếu `readConcern: 'majority'`: Client đọc ở Primary hoặc Secondary với `local` có thể đọc phải dữ liệu sắp bị rollback."
+					),
+					"fact": "Ngoại lệ: Telemetry, clickstream, view counter chấp nhận mất vài giây cuối khi failover có thể dùng `w: 1` (hoặc `w: 0` cho fire-and-forget) để tối đa throughput.",
 					"takeaway": "Dữ liệu tài chính/đơn hàng luôn dùng `w: 'majority'` + `readConcern: 'majority'`.",
 				},
 			],
@@ -149,7 +158,12 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không dùng `_id` hoặc `createdAt` làm Ranged Shard Key cho đơn giản?",
-					"body": "Vì giá trị tăng đơn điệu luôn rơi vào chunk lớn nhất ở đúng 1 shard cuối (Monotonic Hotspot), khiến 7 shard còn lại ngồi chơi còn 1 shard sập!",
+					"body": (
+						"1) Monotonic Hotspot (Nút cổ chai 1 shard): ObjectId và timestamp luôn tăng dần theo thời gian. Trong Ranged Sharding, mọi giá trị lớn nhất luôn rơi vào cùng 1 Chunk cuối cùng nằm trên 1 Shard duy nhất -> 100% traffic ghi đổ dồn vào 1 máy, 7 shard còn lại ngồi chơi!\n"
+						"2) Chậm Splitter/Balancer: Balancer phải liên tục chia nhỏ và di chuyển chunk từ shard nóng sang shard khác, gây tốn thêm I/O mạng và đĩa.\n"
+						"3) Scatter-Gather nếu thiếu prefix: Nếu sau này query theo `userId` hoặc `tenantId` mà Shard Key chỉ là `_id`, `mongos` buộc phải hỏi TẤT CẢ shard."
+					),
+					"fact": "Ngoại lệ: Nếu dữ liệu cũ ít đọc và bạn kết hợp Zone Sharding theo tháng (archived shards) với lượng ghi vừa phải, Ranged time-based mới có ích cho việc drop/archive theo tháng.",
 					"takeaway": "Dùng Hashed Shard Key hoặc Compound Key `{ tenantId: 1, _id: 'hashed' }` để phân tán write đều.",
 				},
 			],
