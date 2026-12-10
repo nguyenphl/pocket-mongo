@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MongoDB
+Comment=MongoDB Interview & Mastery
+Exec=/usr/local/bin/pocket-mongo
+Terminal=false
+Categories=Education;Development;
