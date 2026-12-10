@@ -64,8 +64,12 @@ SPEC = {
 			"steps": [
 				{
 					"tag": "Bản chất",
-					"heading": "Tại sao thứ tự cột trong Compound Index quyết định tốc độ?",
-					"body": "Thứ tự chuẩn là E -> S -> R: 1) Equality (=, $in đơn), 2) Sort (ORDER BY), 3) Range ($gt, $lt, $gte). Nếu đặt Range trước Sort, Mongo phải đọc hết vùng Range rồi mới SORT trên RAM (tối đa 100MB dễ lỗi Sort exceeded memory limit!).",
+					"heading": "Tại sao thứ tự cột trong Compound Index (E -> S -> R) quyết định sống còn?",
+					"body": (
+						"1) Equality (`=`, `$in` đơn) đứng đầu: Cắt thu hẹp ngay phạm vi cây B-Tree xuống 1 nhánh duy nhất.\n"
+						"2) Sort (`ORDER BY`) đứng giữa: Bên trong nhánh vừa cắt đó, dữ liệu ĐÃ được sắp xếp sẵn theo đúng chiều Sort -> MongoDB trả về thẳng mà KHÔNG tốn RAM để sort!\n"
+						"3) Range (`$gt`, `$lt`, `$gte`) đứng cuối: Nếu đặt Range trước Sort, cây B-Tree sắp theo Range chứ không theo Sort -> MongoDB buộc phải đọc hết vùng Range vào RAM để sort lại, dễ nổ lỗi `Sort exceeded memory limit of 104857600 bytes` (100MB)!"
+					),
 					"diagram": (
 						"Compound Index: { status:1, createdAt:-1, amount:1 }\n"
 						"  [E] status = 'PAID'     (thu hẹp tập)\n"
@@ -386,9 +390,84 @@ SPEC = {
 		{
 			"tag": "MSA/Saga",
 			"q": "Tại sao giữa Service Postgres và Service MongoDB không dùng Distributed Transaction (2PC)?",
-			"physics": "Two-Phase Commit (2PC) giữ lock trên cả 2 DB qua mạng trong lúc chờ coordinator -> nếu 1 bên chậm hoặc rớt mạng, toàn bộ DB bị treo lock dây chuyền (blocking protocol) và throughput tụt thê thảm.",
-			"senior": "Dùng Saga Pattern qua Message Queue (Kafka/RabbitMQ): mỗi bước thực hiện local transaction + phát event; nếu bước sau lỗi thì chạy Compensating Transaction (hoàn tác) kết hợp Outbox/Inbox.",
+			"physics": (
+				"1) Two-Phase Commit (2PC) buộc Coordinator khoá tài nguyên trên CẢ 2 DB qua mạng trong lúc chờ các node vote/commit.\n"
+				"2) Chỉ cần 1 node chậm hoặc rớt mạng giữa pha Prepare và Commit -> toàn bộ DB bị treo lock dây chuyền (blocking protocol) và throughput tụt thê thảm.\n"
+				"3) Không tương thích giữa 2 engine hoàn toàn khác nhau (Postgres + Mongo)."
+			),
+			"senior": "Dùng Saga Pattern qua Message Queue (Kafka/RabbitMQ): mỗi bước chạy local transaction + Outbox; nếu bước sau lỗi thì phát event chạy Compensating Transaction hoàn tác.",
 			"exception": "Chỉ dùng Transaction cục bộ bên trong ranh giới của 1 service duy nhất.",
+		},
+		{
+			"tag": "ESR Index",
+			"q": "Tại sao không đặt điều kiện Range ($gt, $lt) trước Sort trong Compound Index MongoDB?",
+			"physics": (
+				"1) B-Tree sắp xếp tuần tự theo cột trái trước rồi mới tới cột phải. Nếu đặt `(status, amount, createdAt)` cho query `status='PAID' AND amount > 100 SORT createdAt`:\n"
+				"2) Tất cả bản ghi có `amount=101`, `amount=102`,... nằm rải rác các `createdAt` khác nhau -> kết quả đọc ra KHÔNG có thứ tự `createdAt`.\n"
+				"3) Mongo buộc phải đọc toàn bộ tập Range vào RAM để tự Sort -> đụng trần cứng **100MB in-memory sort** là crash query!"
+			),
+			"senior": "Luôn đánh Compound Index theo đúng thứ tự **ESR**: Equality (`status`) -> Sort (`createdAt`) -> Range (`amount`).",
+			"exception": "Khi dữ liệu kết quả cực nhỏ (< vài trăm doc) hoặc chạy báo cáo nền có bật `allowDiskUse(true)`.",
+		},
+		{
+			"tag": "Search",
+			"q": "Tại sao dùng `find({ name: /coffee/i })` lại làm CPU MongoDB vọt lên 100% dù đã đánh Index?",
+			"physics": (
+				"1) B-Tree sắp xếp chuỗi theo thứ tự từ trái sang phải (prefix). Một regex không neo đầu (`/.../`) hoặc có cờ `/i` (case-insensitive) không thể tìm bằng prefix của cây B-Tree bình thường.\n"
+				"2) MongoDB buộc phải chuyển sang `COLLSCAN` hoặc quét toàn bộ Index key từ đầu tới cuối (100% keys examined)!"
+			),
+			"senior": "Chỉ dùng regex neo đầu phân biệt hoa thường (`/^coffee/`) cho B-Tree; nếu cần tìm kiếm tự do hãy dùng Text Index, Atlas Search hoặc đồng bộ sang Elasticsearch.",
+			"exception": "Collection siêu nhỏ (< vài nghìn document) nằm gọn trong WiredTiger cache.",
+		},
+		{
+			"tag": "Pagination",
+			"q": "Tại sao không dùng `.skip(100000).limit(20)` cho phân trang sâu trên MongoDB?",
+			"physics": (
+				"1) MongoDB không giữ con trỏ đếm vị trí sẵn trên B-Tree. Để chạy `skip(100000)`, nó vẫn phải duyệt qua 100.000 index entries, đếm từng cái rồi vứt đi!\n"
+				"2) Càng sang trang sâu, `totalKeysExamined` và thời gian CPU càng tăng tuyến tính O(N)."
+			),
+			"senior": "Dùng Range-based (Cursor) pagination: `find({ _id: { $lt: lastId } }).sort({ _id: -1 }).limit(20)` để nhảy thẳng O(log N).",
+			"exception": "UI phân trang cố định số trang trên tập dữ liệu nhỏ (<5.000 docs).",
+		},
+		{
+			"tag": "Pipeline",
+			"q": "Tại sao trong Aggregation Pipeline không đặt `$match` sau `$group` hoặc `$unwind`?",
+			"physics": (
+				"1) Chỉ các stage `$match` và `$sort` nằm ở ĐẦU pipeline mới sử dụng được B-Tree Index của collection.\n"
+				"2) Nếu đặt `$unwind` (bung mảng 100 phần tử) hoặc `$group` lên trước, MongoDB phải đọc toàn bộ collection từ đĩa, bung nhân bản dữ liệu trên RAM rồi mới lọc bỏ -> dễ tràn giới hạn 100MB/stage và ngốn CPU."
+			),
+			"senior": "Luôn đẩy `$match` + `$sort` lên đầu tiên, dùng `$project` sớm để cắt field thừa trước khi `$group` / `$lookup`.",
+			"exception": "Lọc trên chính trường tổng hợp mới sinh ra bởi `$group` (như `total > 1000`) thì `$match` đó bắt buộc đứng sau `$group`, nhưng vẫn phải có `$match` lọc thô ở đầu.",
+		},
+		{
+			"tag": "Atomic",
+			"q": "Tại sao không `findOne()` về app rồi trừ tồn kho và gọi `replaceOne()`?",
+			"physics": (
+				"1) Race Condition (Lost Update): Request A và Request B cùng đọc `qty = 5`, cùng trừ 1 thành `4`, cùng ghi đè `qty = 4` -> bán 2 món nhưng kho chỉ giảm 1!\n"
+				"2) Network overhead: tốn 2 round-trip mạng và gửi lại nguyên cả document lớn thay vì chỉ sửa 1 field."
+			),
+			"senior": "Dùng Atomic Operator ngay trên DB: `findOneAndUpdate({ _id: sku, qty: { $gte: 1 } }, { $inc: { qty: -1 } })` (1-doc write luôn atomic ở MongoDB).",
+			"exception": "Không có ngoại lệ cho trừ kho/số dư; luôn dùng atomic operator hoặc Optimistic Lock (`version`).",
+		},
+		{
+			"tag": "Batch",
+			"q": "Tại sao import 10.000 document không dùng `insertMany(docs)` mặc định (ordered: true)?",
+			"physics": (
+				"1) `ordered: true` (mặc định) buộc MongoDB chèn TUẦN TỰ từng document một: document thứ 50 lỗi trùng `_id` -> dừng luôn 9.950 document còn lại và không tận dụng được ghi song song.\n"
+				"2) Với `bulkWrite(ops, { ordered: false })`, các lệnh ghi độc lập được thực thi song song và bỏ qua lỗi cục bộ."
+			),
+			"senior": "Dùng `bulkWrite(ops, { ordered: false })` theo batch ~500–1.000 ops để vừa tối ưu throughput vừa không nghẽn buffer mạng 16MB.",
+			"exception": "Khi thứ tự chèn bắt buộc phải dừng ngay nếu bước trước lỗi.",
+		},
+		{
+			"tag": "Projection",
+			"q": "Tại sao không đọc nguyên cả document khi API chỉ cần 2 trường `name` và `price`?",
+			"physics": (
+				"1) Nếu thiếu Projection, WiredTiger phải đọc cả document gốc từ đĩa/cache (kể cả mảng/text nặng), giải nén Snappy/zstd, serialize BSON gửi qua mạng.\n"
+				"2) Nếu 2 trường cần lấy ĐÃ nằm trong Index và bạn thêm Projection `{ name: 1, price: 1, _id: 0 }`, MongoDB đạt **Covered Query** (`totalDocsExamined = 0` — trả thẳng từ RAM Index không chạm document gốc!)."
+			),
+			"senior": "Luôn dùng Projection chỉ lấy field cần thiết; thêm `_id: 0` nếu không cần `_id` để tối đa cơ hội Covered Query.",
+			"exception": "Khi thực sự cần nguyên document để chỉnh sửa rồi lưu lại.",
 		},
 	],
 }
