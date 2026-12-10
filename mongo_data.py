@@ -156,6 +156,35 @@ SPEC = {
 				},
 			],
 		},
+		{
+			"id": "mg_senior_diag",
+			"level": "adv",
+			"title": "[Senior] Soi explain('executionStats'), Idempotency & Schema Versioning",
+			"steps": [
+				{
+					"tag": "Debug Prod",
+					"heading": "Đọc tỷ lệ vàng trên explain('executionStats')",
+					"body": "Đừng chỉ nhìn query chạy nhanh lúc dev. Chạy `.explain('executionStats')` và soi 3 con số: `executionTimeMillis`, `totalKeysExamined`, và `totalDocsExamined` vs `nReturned`. Nếu `nReturned = 10` mà `totalDocsExamined = 500.000` -> Index đang không lọc được hoặc thiếu ESR!",
+					"diagram": (
+						"executionStats checklist:\n"
+						"  stage: COLLSCAN (Xấu!) vs IXSCAN (Tốt!)\n"
+						"  totalDocsExamined / nReturned ≈ 1:1 (Lý tưởng)\n"
+						"  totalDocsExamined == 0 -> Covered Query!"
+					),
+					"code": "db.orders.find({ userId: 42, status: 'PAID' }).explain('executionStats')",
+					"fact": "Nếu thấy `stage: SORT` (không phải `SORT_KEY_GENERATOR`) trên explain -> Mongo đang phải sort trên RAM (nguy cơ đụng trần 100MB!).",
+					"takeaway": "Luôn tối ưu để đạt IXSCAN + tỷ lệ totalDocsExamined/nReturned gần 1:1 (hoặc 0 với Covered Query).",
+				},
+				{
+					"tag": "Kiến trúc",
+					"heading": "Idempotency với Unique Index + $setOnInsert & Schema Versioning",
+					"body": "Khi consume Kafka/SQS bị giao trùng (at-least-once), dùng Unique Index trên `eventId` kết hợp `updateOne({ eventId }, { $setOnInsert: payload }, { upsert: true })` để xử lý idempotent 100% ở mức DB. Khi đổi cấu trúc document lớn, thêm `schemaVersion: 2` và dùng Lazy Migration khi app đọc bản ghi cũ.",
+					"code": "db.processed_events.updateOne(\n  { eventId: msg.id }, { $setOnInsert: { at: new Date() } }, { upsert: true }\n);",
+					"fact": "Trong MongoDB Multi-document Transaction, nếu 2 transaction chạm cùng 1 document sẽ ném `TransientTransactionError` -> luôn bọc retry loop hoặc dùng `withTransaction()` driver helper!",
+					"takeaway": "Dùng Unique Index + $setOnInsert cho Idempotency; schemaVersion + Lazy Migration cho 0-downtime schema evolution.",
+				},
+			],
+		},
 	],
 	"shorts": [
 		{"id": "mgs1", "title": "Quy tắc ESR", "core": "Thứ tự Compound Index: Equality → Sort → Range.", "analogy": "Tìm đúng kệ sách (Equality), xếp theo thứ tự năm (Sort), rồi lấy từ năm 2020–2024 (Range).", "one_liner": "Đặt Sort trước Range trong Compound Index để tránh sort in-memory tràn 100MB."},
@@ -163,6 +192,7 @@ SPEC = {
 		{"id": "mgs3", "title": "Unbounded Array", "core": "Mảng nhúng tăng vô hạn làm document bị cấp phát lại chỗ và vượt 16MB.", "analogy": "Nhét mãi quần áo vào 1 vali nhỏ: mỗi lần đầy lại phải mua vali to hơn chuyển sang.", "one_liner": "Nếu mảng con vượt vài trăm phần tử hoặc tăng mãi, chuyển sang Referencing hoặc Bucket Pattern."},
 		{"id": "mgs4", "title": "Shard Key Hotspot", "core": "Dùng timestamp/_id làm Ranged Shard Key dồn toàn bộ write vào 1 shard cuối.", "analogy": "Mở 10 quầy thu ngân nhưng bắt mọi khách tới sau xếp chung vào quầy số 10.", "one_liner": "Tránh shard key tăng đơn điệu cho workload ghi nhiều; dùng Hashed Key hoặc Compound Key."},
 		{"id": "mgs5", "title": "Scatter-Gather Query", "core": "Query trên Sharded Cluster không chứa Shard Key buộc mongos hỏi TẤT CẢ shard.", "analogy": "Không nhớ tên tỉnh nên phải gọi hỏi hết 63 bưu điện thay vì gọi đúng 1 nơi.", "one_liner": "Luôn thiết kế Shard Key gắn với field thường có trong filter (như tenantId / userId)."},
+		{"id": "mgs6", "title": "Tỷ lệ 1:1 trong explain()", "core": "totalDocsExamined nên xấp xỉ nReturned (hoặc = 0 nếu Covered Query).", "analogy": "Mở đúng 10 hồ sơ để lấy 10 người, thay vì lật 500.000 hồ sơ mới chọn ra 10.", "one_liner": "Soi executionStats kiểm tra COLLSCAN, SORT stage trên RAM và tỷ lệ DocsExamined/nReturned."},
 	],
 	"twists": [
 		{
@@ -201,6 +231,18 @@ SPEC = {
 			"why": "Document lớn dần phải cấp phát lại vùng nhớ trên đĩa, làm tăng fragmentation và chạm trần 16MB BSON.",
 			"interview_say": "Không embed mảng tăng vô hạn; tách sang collection con có reference hoặc dùng Bucket Pattern.",
 		},
+		{
+			"scenario": "Consumer xử lý thanh toán nhận trùng 1 message từ Kafka khiến đơn hàng có nguy cơ bị trừ tiền 2 lần khi dùng MongoDB!",
+			"options": [
+				"Tạo Unique Index trên idempotencyKey/eventId + updateOne(..., {$setOnInsert}, {upsert:true}) để chặn trùng nguyên tử",
+				"Đọc findOne() trước rồi mới insertOne() ở code app",
+				"Đổi readPreference sang secondary",
+				"Tăng WiredTiger cache lên 80% RAM",
+			],
+			"answer": 0,
+			"why": "findOne() rồi insertOne() có cửa sổ Race Condition khi 2 worker chạy song song; Unique Index + $setOnInsert khoá trùng ở mức storage engine.",
+			"interview_say": "Luôn đảm bảo idempotency ở tầng DB bằng Unique Index + upsert/$setOnInsert thay vì check-then-insert ở app.",
+		},
 	],
 	"deeps": [
 		{
@@ -224,6 +266,7 @@ SPEC = {
 		{"id": "mgq5", "q": "Trong Aggregation Pipeline, stage nào nên đặt lên đầu tiên để tận dụng Index?", "options": ["$match (và $sort ngay sau nếu cần)", "$unwind", "$group", "$lookup"], "answer": 0, "explain": "Chỉ $match và $sort ở đầu pipeline mới sử dụng được B-Tree Index của collection."},
 		{"id": "mgq6", "q": "Để theo dõi thay đổi dữ liệu real-time trong MongoDB (tương tự CDC) mà không phải polling, dùng tính năng nào?", "options": ["Change Streams (watch() kèm resumeToken)", "TTL Index", "GridFS", "capped collection polling bằng skip()"], "answer": 0, "explain": "Change Streams đọc trực tiếp Oplog trên Replica Set và hỗ trợ resumeToken khi app khởi động lại."},
 		{"id": "mgq7", "q": "Khi ghi batch 5.000 document mà muốn nếu 1 document lỗi trùng key thì 4.999 document còn lại vẫn được ghi tiếp, dùng gì?", "options": ["bulkWrite(ops, { ordered: false })", "insertMany(ops, { ordered: true })", "Multi-document transaction", "w: 0"], "answer": 0, "explain": "ordered: false cho phép MongoDB thực thi song song và không dừng toàn batch khi gặp lỗi cục bộ."},
+		{"id": "mgq8", "q": "Trong `explain('executionStats')`, dấu hiệu nào cho thấy Index đang hoạt động tối ưu nhất?", "options": ["Stage là IXSCAN và tỷ lệ totalDocsExamined / nReturned gần 1:1 (hoặc 0)", "Stage là COLLSCAN", "totalDocsExamined gấp 1000 lần nReturned", "Có stage SORT ở cuối"], "answer": 0, "explain": "1:1 nghĩa là mỗi document đọc từ đĩa đều là kết quả trả về; = 0 nghĩa là Covered Query hoàn toàn từ Index."},
 	],
 	"interviews": [
 		{
@@ -243,6 +286,15 @@ SPEC = {
 			],
 			"model_answer": "ESR viết tắt của Equality, Sort, Range. Ta đặt field so sánh bằng (=) đầu tiên để thu hẹp tập dữ liệu, tiếp theo là field Sort để B-Tree trả về đúng thứ tự luôn (tránh lỗi Sort exceeded memory limit 100MB trên RAM), và cuối cùng mới tới các điều kiện khoảng ($gt, $lt).",
 		},
+		{
+			"q": "Làm sao tiến hoá Schema (Schema Migration) cho collection 50 triệu document trên MongoDB mà không downtime?",
+			"rubric": [
+				("Gắn schemaVersion trên document", ["schemaversion", "version", "phiên bản"]),
+				("Lazy migration khi đọc + Dual-read/write", ["lazy", "dual", "đọc", "tương thích"]),
+				("Backfill theo batch + reshard/index background", ["batch", "backfill", "background", "0-downtime"]),
+			],
+			"model_answer": "Thêm trường `schemaVersion` vào document. Code mới đọc hiểu được cả v1 lẫn v2 (Lazy Migration: đọc v1 thì convert sang v2 và cập nhật dần), kết hợp job backfill chạy nền theo batch nhỏ với throttle để không làm tràn WiredTiger cache và ảnh hưởng p99 production.",
+		},
 	],
 	"facts": [
 		{"kind": "FACT", "title": "_id mặc định chứa luôn thời gian tạo", "body": "4 byte đầu của ObjectId chính là Unix timestamp (tính bằng giây). Bạn có thể lấy thời gian tạo bằng objectId.getTimestamp() mà không cần trường createdAt.", "tip": "Cẩn thận: không nên lộ ObjectId nội bộ nếu bạn muốn giấu tốc độ tăng trưởng user/đơn hàng."},
@@ -251,5 +303,7 @@ SPEC = {
 		{"kind": "TIP", "title": "Covered Query với Projection", "body": "Nếu mọi field trong filter VÀ projection đều nằm trong Index (kể cả ẩn _id: 0), MongoDB trả kết quả ngay từ Index mà không đọc document gốc!", "tip": "Luôn thêm { _id: 0 } nếu không cần _id để đạt Covered Query (totalDocsExamined = 0)."},
 		{"kind": "FACT", "title": "WiredTiger cache mặc định lấy 50% RAM trống", "body": "WiredTiger giữ working set (index + hot documents) trong RAM (mặc định ~50% of (RAM - 1GB)). Khi working set vượt RAM, disk I/O tăng vọt làm latency dựng đứng.", "tip": "Theo dõi page faults và giữ kích thước tất cả Index nằm gọn trong WiredTiger cache."},
 		{"kind": "TIP", "title": "Partial Index tiết kiệm tới 80% RAM", "body": "Nếu 95% đơn hàng là COMPLETED và app chỉ hay quét đơn PENDING, đánh Partial Index với partialFilterExpression: { status: 'PENDING' }.", "tip": "Partial Index vừa nhỏ hơn nhiều, vừa giảm chi phí cập nhật index khi ghi."},
+		{"kind": "FACT", "title": "reshardCollection từ MongoDB 5.0+", "body": "Trước đây chọn sai Shard Key là 'án tử' phải dump/restore toàn cụm. Từ MongoDB 5.0+, lệnh `db.adminCommand({ reshardCollection: ..., key: ... })` cho phép đổi Shard Key trực tuyến không downtime!", "tip": "Nắm câu này khi phỏng vấn về Sharding để ghi điểm kiến thức cập nhật."},
+		{"kind": "TIP", "title": "allowDiskUse(true) cho Aggregation nặng", "body": "Mỗi stage trong Aggregation Pipeline cũng bị giới hạn 100MB RAM. Nếu chạy báo cáo lớn thỉnh thoảng vượt 100MB, thêm `{ allowDiskUse: true }` (nhưng đừng dùng thay cho việc sửa Index ESR!).", "tip": "Phân biệt rõ: report chạy nền dùng allowDiskUse(true); API realtime bắt buộc sửa ESR Index."},
 	],
 }
