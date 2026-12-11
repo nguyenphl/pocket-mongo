@@ -469,5 +469,215 @@ SPEC = {
 			"senior": "Luôn dùng Projection chỉ lấy field cần thiết; thêm `_id: 0` nếu không cần `_id` để tối đa cơ hội Covered Query.",
 			"exception": "Khi thực sự cần nguyên document để chỉnh sửa rồi lưu lại.",
 		},
+		{
+			"tag": "16MB / Unbounded",
+			"q": "Tại sao không `$push` toàn bộ bình luận, lịch sử đơn hàng hay log vào 1 mảng bên trong document cha?",
+			"physics": (
+				"1) MongoDB giới hạn cứng **16MB / document**. Mảng tăng không giới hạn (Unbounded Array) sớm muộn sẽ chạm trần 16MB và làm chết hẳn tính năng ghi.\n"
+				"2) Mỗi lần `$push` làm document phình to, WiredTiger phải ghi lại bản mới + cập nhật lại toàn bộ **Multikey Index** trên mảng đó + đẩy bản ghi khổng lồ qua Oplog!"
+			),
+			"senior": "Giới hạn mảng con nhỏ (< vài trăm phần tử); dữ liệu tăng vô hạn phải tách collection riêng (Child Referencing), hoặc dùng **Bucket Pattern** / **Outlier Pattern**.",
+			"exception": "Mảng cố định cực nhỏ (vd: 3–5 địa chỉ giao hàng hoặc tags ngắn của 1 sản phẩm).",
+		},
+		{
+			"tag": "Over-Indexing",
+			"q": "Tại sao không tạo thật nhiều Index (10–15 index mỗi collection) để query nào cũng nhanh?",
+			"physics": (
+				"1) Mỗi lệnh `INSERT / UPDATE / DELETE` phải cập nhật **TẤT CẢ** cây B-Tree Index trên collection đó -> ghi chậm gấp 5–10 lần.\n"
+				"2) WiredTiger dùng chung **RAM Cache** (mặc định ~50% RAM) cho cả dữ liệu lẫn Index. Quá nhiều Index đẩy hot data ra khỏi RAM -> toàn bộ hệ thống đọc đĩa chậm dây chuyền!"
+			),
+			"senior": "Áp dụng quy tắc **ESR** để gộp nhiều query vào ít Compound Index nhất; định kỳ dùng `$indexStats` xóa các Index có `accesses.ops = 0`.",
+			"exception": "Collection chỉ đọc/ít ghi (như danh mục sản phẩm cập nhật 1 lần/ngày) có thể giữ nhiều index hơn.",
+		},
+		{
+			"tag": "Low Cardinality",
+			"q": "Tại sao tạo Index cho trường boolean như `{ isDeleted: 1 }` hoặc `{ isActive: 1 }` (50/50) lại phản tác dụng?",
+			"physics": (
+				"1) Nếu 95% document là `isDeleted: false`, quét Index cho `false` vẫn phải nhảy qua 95% mục Index rồi nhảy ngẫu nhiên xuống đĩa lấy 95% document -> **chậm hơn `COLLSCAN` tuần tự**!\n"
+				"2) Mỗi lần thêm/xóa phải cập nhật 1 cây Index không giúp lọc hẹp dữ liệu."
+			),
+			"senior": "Dùng **Partial Index** chỉ đánh index cho phần thiểu số hiếm gặp: `{ isDeleted: 1 }` với `partialFilterExpression: { isDeleted: true }` (hoặc `status: 'PENDING'`).",
+			"exception": "Trường nằm ở đầu Compound Index? Cũng không nên — theo ESR nên đặt equality có độ chọn lọc cao hơn trước nếu không dùng Partial Index.",
+		},
+		{
+			"tag": "Multikey Array",
+			"q": "Tại sao MongoDB cấm tạo Compound Index chứa 2 trường đều là Array (`cannot index parallel arrays`)?",
+			"physics": (
+				"1) Nếu document có `tags` (20 phần tử) và `colors` (10 phần tử), đánh Compound Index cả 2 mảng sẽ tạo ra **tích Đề-các `20 × 10 = 200` index entries** cho chỉ 1 document!\n"
+				"2) Chỉ vài nghìn document như vậy sẽ làm Index nổ tung hàng triệu entries, tràn RAM WiredTiger ngay lập tức."
+			),
+			"senior": "Chỉ đưa tối đa **1 trường Array** vào mỗi Compound Index; nếu cần lọc cả 2 mảng hãy tách thành 2 index riêng hoặc dùng Atlas Search / Inverted Index.",
+			"exception": "Không có ngoại lệ — MongoDB chặn cứng lỗi này ở tầng engine.",
+		},
+		{
+			"tag": "Shard Key",
+			"q": "Tại sao chọn `_id` (ObjectId tăng dần) hoặc `hashed _id` làm Shard Key đều có thể gây chết cụm Sharded Cluster?",
+			"physics": (
+				"1) **`ObjectId` tăng dần**: Mọi document mới đều lớn hơn document cũ -> **100% lệnh ghi dồn hết vào Chunk cuối cùng trên đúng 1 Shard (Hot Shard)**, các shard khác ngồi chơi!\n"
+				"2) **`hashed _id`**: Rải đều ghi, NHƯNG khi query theo khoảng thời gian/trạng thái (`createdAt >= ...`), `mongos` không biết nằm ở shard nào -> **Scatter-Gather** bắn query tới TẤT CẢ các shard!"
+			),
+			"senior": "Chọn Compound Shard Key có **Cardinality cao + Write Distribution đều + Khớp Query phổ biến** (vd: `{ tenantId: 1, createdAt: 1 }` hoặc `{ region: 1, userId: 1 }`).",
+			"exception": "Workload thuần `findOne({ _id })` theo key đơn thì `{ _id: 'hashed' }` vẫn rất tốt.",
+		},
+		{
+			"tag": "Low-Card Shard",
+			"q": "Tại sao không dùng `{ status: 1 }` hoặc `{ country: 1 }` làm Shard Key?",
+			"physics": (
+				"1) Chỉ có 3–5 giá trị `status` -> không thể chia nhỏ (split) các document cùng `status = 'PAID'` ra nhiều Chunk khác nhau!\n"
+				"2) Sinh ra **Jumbo Chunk** khổng lồ không di chuyển/cân bằng được giữa các shard, làm 1 shard đầy 100% đĩa trong khi shard khác trống."
+			),
+			"senior": "Luôn kết hợp thêm trường có độ phân mảnh cao phía sau (vd: `{ country: 1, userId: 1 }`) để chunk luôn chia nhỏ được.",
+			"exception": "Không ngoại lệ cho shard key production.",
+		},
+		{
+			"tag": "$lookup Trap",
+			"q": "Tại sao lạm dụng `$lookup` join 3–4 collection hàng triệu document trên MongoDB lại chậm hơn SQL JOIN?",
+			"physics": (
+				"1) MongoDB không tối ưu cho multi-table relational join: `$lookup` chạy kiểu **Nested Loop** tra cứu từng document sang collection đích (đặc biệt tốn I/O nếu trường `foreignField` bên kia thiếu Index!).\n"
+				"2) Trên Sharded Cluster, `$lookup` xuyên shard tốn network round-trip liên tục giữa các shard."
+			),
+			"senior": "Nhúng dữ liệu đọc thường xuyên (Extended Reference Pattern: lưu sẵn `customerName`, `productTitle` trong `order`), chỉ dùng `$lookup` cho báo cáo ít chạy hoặc collection nhỏ đã có Index.",
+			"exception": "Pipeline analytics chạy nền (offline/batch) trên Secondary node.",
+		},
+		{
+			"tag": "Pipeline Order",
+			"q": "Tại sao đặt `$unwind` hoặc `$project` nặng trước `$match` trong Aggregation Pipeline lại gây sập RAM?",
+			"physics": (
+				"1) Nếu có 100.000 đơn hàng, mỗi đơn 50 sản phẩm: `$unwind('$items')` trước `$match` sẽ nhân bùng lên **5.000.000 document trung gian** trong RAM rồi mới lọc bỏ 99%!\n"
+				"2) Đặt `$project` đổi tên field trước `$match` còn làm MongoDB **mất khả năng dùng Index** ở đầu pipeline."
+			),
+			"senior": "Luôn đặt **`$match` (và `$sort` đầu) lên ngay Stage #1** để tận dụng Index, thu hẹp số document rồi mới `$unwind` -> `$match` lần 2 -> `$group`.",
+			"exception": "Khi điều kiện lọc bắt buộc phải tính từ trường sinh ra sau `$unwind` (nhưng vẫn nên lọc thô ở Stage #1 trước bằng `$elemMatch`).",
+		},
+		{
+			"tag": "Regex Case",
+			"q": "Tại sao `find({ name: /^coffee/i })` (có cờ `/i` không phân biệt hoa thường) vẫn thường quét chậm dù `name` có Index?",
+			"physics": (
+				"1) B-Tree mặc định phân biệt hoa thường (`'Coffee' != 'coffee'`). Khi thêm cờ `/i`, MongoDB không thể dừng ở nhánh `'c'` mà phải **quét toàn bộ cây Index** để so khớp cả `'C'` lẫn `'c'`!\n"
+				"2) Tương tự, bỏ dấu `^` (`/coffee/i`) buộc `COLLSCAN` hoặc quét 100% Index."
+			),
+			"senior": "Lưu thêm field chuẩn hóa `nameLower` (viết thường) + query `{ nameLower: /^coffee/ }`, hoặc tạo Index có **Collation `strength: 2`**, hoặc dùng Atlas Search / Elasticsearch cho full-text.",
+			"exception": "Bảng siêu nhỏ vài nghìn document.",
+		},
+		{
+			"tag": "Multi-Doc Tx",
+			"q": "Tại sao có Multi-Document Transaction (ACID) rồi mà MongoDB vẫn khuyên tránh lạm dụng?",
+			"physics": (
+				"1) Transaction giữ **WiredTiger Snapshot & Locks** suốt thời gian chạy -> tăng **Cache Pressure** (WiredTiger phải giữ các bản cũ trong RAM, dễ gây nghẽn toàn server nếu transaction mở lâu).\n"
+				"2) Dễ gặp **`TransientTransactionError` / WriteConflict** khi nhiều client sửa cùng document -> app bắt buộc phải viết vòng lặp retry!"
+			),
+			"senior": "Thiết kế schema gom dữ liệu cần ACID vào **1 document** (single-document write luôn atomic mà không cần transaction); chỉ dùng Multi-Doc Tx cho luồng tiền/kho hiếm khi bắt buộc sửa 2 collection.",
+			"exception": "Chuyển khoản giữa 2 tài khoản riêng biệt hoặc tạo đơn + trừ ví bắt buộc atomic chéo collection.",
+		},
+		{
+			"tag": "WriteConcern",
+			"q": "Tại sao ghi dữ liệu tài chính/đơn hàng không nên để `w: 1` (chỉ xác nhận Primary) mà phải dùng `w: 'majority'`?",
+			"physics": (
+				"1) Với `w: 1`, Primary ghi xong vào RAM/Oplog là báo thành công ngay cho app. Nếu 50ms sau Primary chết đột ngột trước khi kịp nhân bản sang Secondary -> Secondary lên làm Primary mới sẽ **KHÔNG có bản ghi đó**!\n"
+				"2) Khi Primary cũ sống lại gia nhập Replica Set, nó phải **Rollback** (vứt bỏ) dữ liệu đã báo thành công cho khách hàng!"
+			),
+			"senior": "Luôn dùng `w: 'majority'` (mặc định từ MongoDB 5.0+) cho mọi dữ liệu quan trọng để đảm bảo không mất dữ liệu khi failover.",
+			"exception": "Log/telemetry/metrics tần suất cao chấp nhận mất vài trăm ms cuối khi crash có thể dùng `w: 1` để giảm latency.",
+		},
+		{
+			"tag": "Secondary Read",
+			"q": "Tại sao đọc từ `readPreference: 'secondary'` để giảm tải cho Primary lại gây lỗi mất dữ liệu vừa tạo?",
+			"physics": (
+				"1) Nhân bản sang Secondary qua Oplog là **bất đồng bộ** (luôn trễ vài ms tới vài giây).\n"
+				"2) User vừa tạo đơn (`Primary`) -> màn hình chuyển trang gọi GET chi tiết đơn (`Secondary`) -> Secondary chưa kịp apply Oplog -> trả về **404 Not Found**!"
+			),
+			"senior": "Mặc định đọc ở `primary` (hoặc `primaryPreferred` + **Causal Consistency Session** nếu cần đọc ở secondary mà vẫn thấy ghi của chính mình); chỉ đẩy báo cáo/analytics sang `secondary`.",
+			"exception": "Báo cáo thống kê cuối ngày, tìm kiếm không đòi hỏi dữ liệu tức thời trong 1–2 giây.",
+		},
+		{
+			"tag": "Oplog / Resume",
+			"q": "Tại sao dùng Change Streams lại có nguy cơ chết luôn luồng đồng bộ với lỗi `ChangeStreamHistoryLost`?",
+			"physics": (
+				"1) Change Streams đọc từ **Oplog** (là một Capped Collection có dung lượng giới hạn, tự ghi đè dữ liệu cũ nhất khi đầy).\n"
+				"2) Nếu service Consumer (Kafka Connect / Worker) chết 4 tiếng đúng lúc hệ thống ghi bão -> Oplog quay vòng ghi đè mất vị trí `resumeToken` -> khi Consumer bật lại sẽ bị **`ChangeStreamHistoryLost`** và mất hẳn sự kiện!"
+			),
+			"senior": "Định kích thước Oplog đủ chứa tối thiểu 24–72 giờ đỉnh tải (`oplogMinRetentionHours`), đặt alert Oplog window, và dùng **Outbox Collection** cho sự kiện nghiệp vụ không được phép mất.",
+			"exception": "Dữ liệu có thể re-sync toàn bộ từ DB gốc khi bị mất `resumeToken` (vd: rebuild Elastic index).",
+		},
+		{
+			"tag": "TTL Index",
+			"q": "Tại sao TTL Index (`expireAfterSeconds`) không xóa document đúng từng giây và dễ gây sụt hiệu năng lúc nửa đêm?",
+			"physics": (
+				"1) Luồng nền xóa TTL chỉ chạy **mỗi 60 giây 1 lần** và xóa theo batch -> document có thể sống quá hạn 1–2 phút.\n"
+				"2) Nếu bạn set `expireAt` cho 5 triệu session cùng hết hạn vào đúng `00:00:00`, đúng 0h đêm MongoDB phải xóa 5 triệu doc + cập nhật mọi Index + ghi 5 triệu lệnh xóa vào Oplog -> gây **I/O Spike** nghẽn cả cụm!"
+			),
+			"senior": "Thêm **Jitter** ngẫu nhiên vào `expireAt` để rải đều việc xóa, và với dữ liệu log khổng lồ theo ngày nên tách Collection theo ngày/tháng rồi `drop()` tức thì.",
+			"exception": "Dữ liệu nhỏ vài nghìn/vài chục nghìn doc mỗi giờ thì TTL Index rất gọn và tiện.",
+		},
+		{
+			"tag": "Sparse vs Partial",
+			"q": "Tại sao dùng `sparse: true` cho Index `email` (unique) vẫn bị lỗi trùng `E11000` khi user không nhập email?",
+			"physics": (
+				"1) `sparse: true` chỉ bỏ qua document **không có key `email`** trong BSON; nếu app ORM/DTO gửi `{ email: null }`, `sparse` vẫn đưa `null` vào Unique Index!\n"
+				"2) Chỉ cần 2 user cùng có `email: null` -> ném ngay lỗi **`E11000 duplicate key error: { email: null }`**!"
+			),
+			"senior": "Thay bằng **Partial Unique Index**: `{ unique: true, partialFilterExpression: { email: { $type: 'string' } } }` — chỉ đánh unique khi `email` thực sự là string.",
+			"exception": "Khi chắc chắn tuyệt đối app luôn `unset` field thay vì gán `null`.",
+		},
+		{
+			"tag": "ObjectId vs UUID",
+			"q": "Tại sao dùng chuỗi UUIDv4 (`'550e8400-e29b-...'`) làm `_id` lại tốn RAM và chậm hơn `ObjectId` mặc định?",
+			"physics": (
+				"1) `ObjectId` là binary **12 bytes** (có 4 bytes timestamp tăng dần ở đầu -> append-only vào cuối B-Tree, cache hit cao).\n"
+				"2) Chuỗi UUIDv4 dài **36 bytes** (gấp 3 lần!) và **ngẫu nhiên hoàn toàn** -> gây phân mảnh B-Tree, phình kích thước mọi Secondary Index (vì mọi Secondary Index đều lưu kèm `_id`), và làm rớt cache WiredTiger!"
+			),
+			"senior": "Giữ `_id` là `ObjectId` (hoặc lưu `UUIDv7` dạng `BinData` 16 bytes nếu bắt buộc dùng UUID).",
+			"exception": "Hệ thống phân tán yêu cầu client tự sinh ID chuẩn UUID trước khi gọi API (nên dùng `UUIDv7` `BinData`).",
+		},
+		{
+			"tag": "GridFS vs S3",
+			"q": "Tại sao có sẵn `GridFS` trong MongoDB nhưng không nên lưu ảnh, PDF hay video vào MongoDB?",
+			"physics": (
+				"1) GridFS cắt file thành các chunk 255KB lưu vào `fs.chunks`: mỗi lần đọc/ghi file tốn kết nối DB, chiếm **RAM Cache WiredTiger** quý giá (đẩy dữ liệu JSON/Index nghiệp vụ ra ngoài!).\n"
+				"2) File nhị phân ghi vào MongoDB còn bị nhân bản qua **Oplog** tới tất cả Secondary, làm phình đĩa và chậm replication gấp nhiều lần so với Object Storage."
+			),
+			"senior": "Lưu file lên **S3 / MinIO / Cloud Storage** + CDN; MongoDB chỉ lưu metadata (`url`, `size`, `mimeType`, `key`).",
+			"exception": "Hệ thống air-gapped nội bộ nhỏ không được phép dựng thêm S3/MinIO và file rất ít.",
+		},
+		{
+			"tag": "Count Trap",
+			"q": "Tại sao `collection.countDocuments({})` trên collection 50 triệu document lại treo hàng chục giây?",
+			"physics": (
+				"1) Khác `count()` cũ đọc metadata, `countDocuments({})` chạy 1 **Aggregation Pipeline** (`$group: { _id: 1, n: { $sum: 1 } }`) để đếm chính xác theo snapshot transaction.\n"
+				"2) Nếu filter rỗng `{}` hoặc filter không có Index, nó phải quét 100% document/index!"
+			),
+			"senior": "Dùng `estimatedDocumentCount()` (`O(1)` đọc từ metadata WiredTiger) khi không cần lọc chính xác; dùng Keyset Pagination (`_id < lastId`) để bỏ tổng số trang.",
+			"exception": "Đếm chính xác trên tập kết quả đã lọc hẹp bằng Index (< vài chục nghìn doc).",
+		},
+		{
+			"tag": "Cursor / OOM",
+			"q": "Tại sao gọi `collection.find({ status: 'PAID' }).toArray()` không có `.limit()` lại dễ làm sập Pod hoặc lỗi `CursorNotFound`?",
+			"physics": (
+				"1) `.toArray()` hút toàn bộ hàng trăm nghìn BSON document vào **Heap RAM** của .NET/Node -> chạm giới hạn RAM container và bị Kubernetes **OOMKilled (Exit 137)**!\n"
+				"2) Nếu dùng Cursor duyệt chậm mà xử lý mỗi item mất quá lâu (>10 phút không getMore), MongoDB Server tự đóng cursor và ném **`CursorNotFound`**!"
+			),
+			"senior": "API luôn bắt buộc `.limit()` (Keyset Pagination); batch job duyệt dữ liệu lớn dùng **Keyset Chunking** (`_id > lastId` theo lô 1.000 doc) thay vì giữ 1 cursor mở quá lâu.",
+			"exception": "Danh mục cấu hình nhỏ chắc chắn dưới vài trăm document.",
+		},
+		{
+			"tag": "Schema Validation",
+			"q": "MongoDB là Schema-less, vậy tại sao bỏ trống không kiểm tra schema (`$jsonSchema`) lại gây lỗi ngầm nghiêm trọng?",
+			"physics": (
+				"1) Chỉ 1 bug code đẩy `'price': '15000'` (string) thay vì `15000` (int) -> MongoDB vẫn cho lưu bình thường.\n"
+				"2) Khi chạy Aggregation `$sum: '$price'`, MongoDB âm thầm **bỏ qua các giá trị string (coi như 0)**, và khi `.sort({ price: 1 })` sẽ xếp lẫn lộn sai hoàn toàn!"
+			),
+			"senior": "Luôn validate chặt ở tầng App (DTO/FluentValidation/Zod) kết hợp bật MongoDB **`$jsonSchema` validator** (`validationLevel: 'moderate'` hoặc `'strict'`) cho các trường cốt lõi.",
+			"exception": "Collection log raw tạm thời từ nhiều webhook bên thứ 3 có cấu trúc tự do.",
+		},
+		{
+			"tag": "allowDiskUse",
+			"q": "Tại sao thấy lỗi `Sort exceeded memory limit of 104857600 bytes` lại không nên chỉ nhắm mắt thêm `.allowDiskUse(true)`?",
+			"physics": (
+				"1) Thêm `.allowDiskUse(true)` chỉ cho phép MongoDB đổ dữ liệu sort tràn ra **file tạm trên ổ đĩa** -> tránh crash query, NHƯNG biến query thành thao tác **Disk I/O nặng nề** (chậm gấp 10–50 lần và tranh IOPS với toàn bộ cụm!).\n"
+				"2) Nếu API người dùng gọi đồng thời 100 request đều spill ra disk, ổ cứng DB sẽ bão hòa ngay."
+			),
+			"senior": "Nguyên nhân gốc là thiếu Index khớp thứ tự Sort (theo quy tắc **ESR**: Equality -> Sort -> Range). Tạo đúng Compound Index để bỏ bước blocking `SORT` trong RAM.",
+			"exception": "Báo cáo BI/Analytics chạy nền 1 lần/đêm bắt buộc sort tập dữ liệu lớn không thể đánh index hết.",
+		},
 	],
 }
