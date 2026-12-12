@@ -82,10 +82,69 @@ SPEC = {
 					"takeaway": "Luôn nhớ ESR: Equality trước, Sort giữa, Range cuối cùng.",
 				},
 				{
-					"tag": "Bẫy",
-					"heading": "Multikey Index & TTL Index",
-					"body": "Index trên field mảng tạo Multikey Index (mỗi phần tử mảng là 1 entry). Không thể tạo compound index gồm 2 field đều là mảng (Cartesian explosion). TTL Index tự xoá document hết hạn sau N giây bằng background thread chạy mỗi 60s.",
-					"takeaway": "1 Compound Index tối đa chỉ được chứa 1 field mảng; TTL không xoá chính xác từng mili-giây.",
+					"tag": "Nâng cao",
+					"heading": "Covered Query, Partial Index vs sparse: true (Bẫy null) & TTL 60s",
+					"body": (
+						"1) Covered Query: Mọi field trong filter, sort VÀ projection đều nằm trong Index (bắt buộc `{ _id: 0 }` nếu `_id` không có trong index) -> `totalDocsExamined: 0`, đọc thẳng từ RAM index!\n"
+						"2) `sparse: true` vs `partialFilterExpression`: `sparse` chỉ bỏ qua document THIẾU field, nhưng vẫn đánh index giá trị `null` (nếu field có `email: null` trên 2 doc -> Unique Sparse vẫn nổ E11000!). Dùng `partialFilterExpression: { email: { $type: 'string' } }` hoặc `{ status: 'PENDING' }` để lọc chính xác và tiết kiệm tới 80% RAM.\n"
+						"3) TTL Index: Background thread chạy mỗi **60 giây** quét và xoá doc hết hạn -> luôn có jitter trễ 0–60s (hoặc hơn nếu đĩa bận), KHÔNG dùng cho logic nghiệp vụ đòi hỏi chính xác từng giây (vẫn phải lọc `expiresAt > now` khi query)."
+					),
+					"code": (
+						"// Covered Query (totalDocsExamined === 0)\n"
+						"db.orders.createIndex({ userId: 1, status: 1, total: 1 });\n"
+						"db.orders.find({ userId: 42, status: 'PAID' }, { _id: 0, total: 1 }).explain('executionStats');\n\n"
+						"// Partial Unique Index tránh bẫy null của sparse: true\n"
+						"db.users.createIndex(\n"
+						"  { email: 1 },\n"
+						"  { unique: true, partialFilterExpression: { email: { $type: 'string' } } }\n"
+						");\n\n"
+						"// TTL Index (xoá sau 3600s, thread chạy mỗi 60s)\n"
+						"db.sessions.createIndex({ createdAt: 1 }, { expireAfterSeconds: 3600 });"
+					),
+					"fact": "Multikey Index (field mảng) không thể dùng làm Covered Query nếu projection trả về chính field mảng đó hoặc khi compound index có 2 field đều là mảng (Mongo chặn Cartesian explosion).",
+					"takeaway": "Covered Query cần `{ _id: 0 }`; dùng `partialFilterExpression` thay `sparse: true`; TTL có jitter ~60s.",
+				},
+			],
+		},
+		{
+			"id": "mg_search",
+			"level": "mid",
+			"title": "Full-Text Search, Regex Traps & Collation",
+			"steps": [
+				{
+					"tag": "Bẫy Regex",
+					"heading": "Anchored Regex `/^prefix/` vs `/sub/` & Collation `strength: 2`",
+					"body": (
+						"1) Regex không neo đầu (`/abc/`) hoặc có cờ case-insensitive (`/^abc/i`): B-Tree lưu chuỗi theo thứ tự byte phân biệt hoa/thường nên KHÔNG thể nhảy tới điểm bắt đầu -> quét toàn bộ Index (full IXSCAN) hoặc COLLSCAN!\n"
+						"2) Chỉ Regex neo đầu phân biệt hoa/thường (`/^abc/`) mới thực hiện được Index Range Scan (`['abc', 'abd')`).\n"
+						"3) Cần tìm chính xác không phân biệt hoa/thường (`email` hoặc `username`)? Tạo Index kèm `collation: { locale: 'en', strength: 2 }` và truyền đúng `collation` đó vào query!"
+					),
+					"code": (
+						"// XẤU: /i phá vỡ B-Tree range scan\n"
+						"db.users.find({ email: /^alice@/i });\n\n"
+						"// TỐT: Case-insensitive dùng Collation Index (strength: 2)\n"
+						"db.users.createIndex({ email: 1 }, { collation: { locale: 'en', strength: 2 } });\n"
+						"db.users.find({ email: 'Alice@Example.com' }).collation({ locale: 'en', strength: 2 });"
+					),
+					"fact": "Collation `strength: 1` bỏ qua cả dấu phụ (diacritics) lẫn hoa/thường; `strength: 2` chỉ bỏ qua hoa/thường nhưng vẫn phân biệt dấu.",
+					"takeaway": "Chỉ `/^prefix/` dùng được B-Tree range scan; tìm không phân biệt hoa/thường dùng Collation `strength: 2`.",
+				},
+				{
+					"tag": "Full-Text",
+					"heading": "`$text` Index (Giới hạn 1/Collection) vs Atlas Search (Lucene)",
+					"body": (
+						"1) `$text` Index tích hợp sẵn: Tách từ (tokenization), bỏ stop words và **stemming** theo ngôn ngữ (`running` -> `run`), hỗ trợ `$search` và `$meta: 'textScore'`. Tuy nhiên có 3 giới hạn cứng: **chỉ tối đa 1 `$text` index mỗi collection**, không hỗ trợ fuzzy/typo tolerance, và không kết hợp tốt với sort phức tạp như ESR.\n"
+						"2) Atlas Search (`$search` stage): Chạy Apache Lucene sidecar (`mongot`), hỗ trợ nhiều index/field, fuzzy matching (`fuzzy: { maxEdits: 2 }`), autocomplete n-gram, highlight và faceted search."
+					),
+					"code": (
+						"// Native $text index (tối đa 1 index/collection)\n"
+						"db.articles.createIndex({ title: 'text', body: 'text' }, { default_language: 'english' });\n"
+						"db.articles.find(\n"
+						"  { $text: { $search: '\"wiredtiger cache\" -mmap' } },\n"
+						"  { score: { $meta: 'textScore' } }\n"
+						").sort({ score: { $meta: 'textScore' } });"
+					),
+					"takeaway": "Native `$text` chỉ có 1 index/collection và không có fuzzy; search sản phẩm phức tạp dùng Atlas Search (Lucene) hoặc Elasticsearch.",
 				},
 			],
 		},
@@ -175,22 +234,58 @@ SPEC = {
 		{
 			"id": "mg_ops",
 			"level": "adv",
-			"title": "Change Streams, Atomic Operators, bulkWrite & Time-Series",
+			"title": "Atomic Updates, Oversell, Optimistic Lock & Multi-Doc Tx",
 			"steps": [
 				{
-					"tag": "Thực tế",
-					"heading": "Atomic Update ($inc, $addToSet, findOneAndUpdate) & Optimistic Lock",
-					"body": "Đừng đọc document về app rồi tính toán và `replaceOne` (gây Lost Update). Hãy dùng operator nguyên tử ngay trên DB: `$inc` (cộng/trừ kho), `$addToSet` (thêm phần tử không trùng), `$setOnInsert` (chỉ gán khi upsert tạo mới), hoặc `findOneAndUpdate` kèm điều kiện `version`.",
-					"code": "db.inventory.findOneAndUpdate({ _id: sku, qty: { $gte: 1 } }, { $inc: { qty: -1 } }, { returnDocument: 'after' })",
-					"fact": "Thao tác trên 1 document đơn lẻ ở MongoDB LUÔN atomic, nên thường không cần tới Multi-Document Transaction!",
-					"takeaway": "Ưu tiên update nguyên tử ($inc/$addToSet) + kiểm tra điều kiện ngay trong filter.",
+					"tag": "Chống Oversell",
+					"heading": "Tại sao `findOne` + `replaceOne` thất bại & Cách sửa bằng Atomic / Optimistic Lock",
+					"body": (
+						"1) Read-Modify-Write (`findOne` -> tính ở app -> `replaceOne`): 2 request Flash Sale cùng đọc `qty: 1`, cùng trừ thành `0` và ghi đè -> **Oversell / Lost Update**!\n"
+						"2) Atomic Conditional Update: Đẩy điều kiện `qty: { $gte: n }` và `$inc: { qty: -n }` vào `findOneAndUpdate`. Thao tác trên 1 document đơn lẻ ở WiredTiger luôn **atomic**.\n"
+						"3) Optimistic Concurrency Control (OCC): Khi logic phức tạp cần đọc về app tính toán, gắn field `version` và lọc `{ _id, version }` kèm `$inc: { version: 1 }`; nếu `matchedCount === 0` thì retry hoặc báo xung đột."
+					),
+					"code": (
+						"// 1) Atomic chống oversell (không cần Transaction!)\n"
+						"const doc = await db.inventory.findOneAndUpdate(\n"
+						"  { _id: sku, qty: { $gte: buyQty } },\n"
+						"  { $inc: { qty: -buyQty } },\n"
+						"  { returnDocument: 'after' }\n"
+						");\n\n"
+						"// 2) Optimistic Locking với version\n"
+						"const res = await db.orders.updateOne(\n"
+						"  { _id: orderId, version: currentVer },\n"
+						"  { $set: { status: 'CONFIRMED' }, $inc: { version: 1 } }\n"
+						");"
+					),
+					"fact": "1 document đơn lẻ ở MongoDB luôn atomic ở mức storage engine; chỉ dùng Multi-Document Transaction khi phải sửa đồng thời nhiều document khác nhau.",
+					"takeaway": "Chống oversell bằng `findOneAndUpdate({ qty: { $gte: n } }, { $inc: { qty: -n } })` hoặc OCC `version`.",
 				},
 				{
-					"tag": "Nâng cao",
+					"tag": "Transaction",
+					"heading": "Multi-Doc Transaction, `WriteConflict` & Deterministic Document Ordering",
+					"body": (
+						"1) WiredTiger dùng **Snapshot Isolation** cho Multi-Doc Transaction: không đợi lock lâu như SQL bi quan, mà nếu 2 transaction cùng sửa 1 document, transaction thứ 2 nhận ngay **`WriteConflict` (`TransientTransactionError`)** và bị abort!\n"
+						"2) Luôn dùng `session.withTransaction(...)` để driver tự retry khi gặp `TransientTransactionError` hoặc `UnknownTransactionCommitResult`.\n"
+						"3) Giảm `WriteConflict` / deadlock logic khi chuyển kho nhiều SKU hoặc chuyển tiền nhiều ví: **sắp xếp danh sách `_id` theo thứ tự tăng dần (deterministic ordering)** trước khi cập nhật trong transaction!"
+					),
+					"code": (
+						"// Tránh deadlock / giảm WriteConflict bằng sort ID tăng dần\n"
+						"const ids = [fromId, toId].sort();\n"
+						"await session.withTransaction(async () => {\n"
+						"  // Luôn thao tác theo thứ tự cố định ids[0] -> ids[1]\n"
+						"  await db.wallets.updateOne({ _id: fromId, bal: { $gte: amt } }, { $inc: { bal: -amt } }, { session });\n"
+						"  await db.wallets.updateOne({ _id: toId }, { $inc: { bal: amt } }, { session });\n"
+						"});"
+					),
+					"fact": "Transaction mặc định có `transactionLifetimeLimitSeconds = 60s` và yêu cầu Replica Set / Sharded Cluster (oplog).",
+					"takeaway": "Dùng `withTransaction()` để auto-retry `WriteConflict`, giữ tx ngắn < 60s và sort ID trước khi lock nhiều doc.",
+				},
+				{
+					"tag": "CDC & Batch",
 					"heading": "Change Streams (CDC Real-time), bulkWrite & Time-Series Collection",
-					"body": "Change Streams theo dõi Oplog theo thời gian thực để bắn thông báo hoặc đồng bộ sang Elastic/Kafka (có resumeToken chống mất sự kiện khi restart). Với batch hàng nghìn ghi, dùng `bulkWrite(..., { ordered: false })` để các lệnh chạy song song không dừng nếu 1 dòng lỗi. Time-Series Collection tự gom bucket và nén cực mạnh cho IoT/Metrics.",
-					"fact": "Change Streams yêu cầu MongoDB chạy ở chế độ Replica Set (hoặc Sharded Cluster) vì nó đọc trực tiếp từ Oplog.",
-					"takeaway": "Change Streams + resumeToken cho CDC real-time; bulkWrite(ordered: false) tăng tốc batch ingest.",
+					"body": "Change Streams theo dõi Oplog theo thời gian thực để bắn thông báo hoặc đồng bộ sang Elastic/Kafka (lưu `resumeToken` để nối tiếp sau restart, hoặc kết hợp Outbox Pattern khi cần gắn chặt với Transaction). Với batch hàng nghìn ghi, dùng `bulkWrite(..., { ordered: false })` để các lệnh chạy song song không dừng nếu 1 dòng lỗi. Time-Series Collection tự gom bucket và nén cực mạnh cho IoT/Metrics.",
+					"fact": "Change Streams yêu cầu Replica Set (hoặc Sharded Cluster) và `fullDocument: 'updateLookup'` nếu cần đọc toàn bộ doc mới khi update.",
+					"takeaway": "Change Streams + `resumeToken` cho CDC real-time; `bulkWrite(ordered: false)` tăng tốc batch ingest.",
 				},
 			],
 		},
@@ -231,6 +326,13 @@ SPEC = {
 		{"id": "mgs4", "title": "Shard Key Hotspot", "core": "Dùng timestamp/_id làm Ranged Shard Key dồn toàn bộ write vào 1 shard cuối.", "analogy": "Mở 10 quầy thu ngân nhưng bắt mọi khách tới sau xếp chung vào quầy số 10.", "one_liner": "Tránh shard key tăng đơn điệu cho workload ghi nhiều; dùng Hashed Key hoặc Compound Key."},
 		{"id": "mgs5", "title": "Scatter-Gather Query", "core": "Query trên Sharded Cluster không chứa Shard Key buộc mongos hỏi TẤT CẢ shard.", "analogy": "Không nhớ tên tỉnh nên phải gọi hỏi hết 63 bưu điện thay vì gọi đúng 1 nơi.", "one_liner": "Luôn thiết kế Shard Key gắn với field thường có trong filter (như tenantId / userId)."},
 		{"id": "mgs6", "title": "Tỷ lệ 1:1 trong explain()", "core": "totalDocsExamined nên xấp xỉ nReturned (hoặc = 0 nếu Covered Query).", "analogy": "Mở đúng 10 hồ sơ để lấy 10 người, thay vì lật 500.000 hồ sơ mới chọn ra 10.", "one_liner": "Soi executionStats kiểm tra COLLSCAN, SORT stage trên RAM và tỷ lệ DocsExamined/nReturned."},
+		{"id": "mgs7", "title": "Covered Query & { _id: 0 }", "core": "Mọi field trong filter, sort và projection đều nằm trong Index -> totalDocsExamined = 0.", "analogy": "Đọc mục lục bìa sau sách đã có đủ tên và số trang nên khỏi cần lật ruột sách.", "one_liner": "Luôn thêm { _id: 0 } nếu _id không nằm trong Compound Index để đạt Covered Query."},
+		{"id": "mgs8", "title": "Bẫy null của sparse: true", "core": "sparse: true chỉ bỏ qua doc thiếu field, vẫn index giá trị null; partialFilterExpression lọc chuẩn hơn.", "analogy": "Thùng thư bỏ qua nhà không có hộp thư, nhưng vẫn ghi số nhà cho hộp thư trống (null) rồi báo trùng.", "one_liner": "Dùng partialFilterExpression: { email: { $type: 'string' } } thay sparse: true cho Unique Index optional."},
+		{"id": "mgs9", "title": "TTL Index 60s & Jitter", "core": "Background thread TTL chạy mỗi 60 giây nên document hết hạn có thể sống thêm 0–60s.", "analogy": "Xe rác đi gom theo khung giờ mỗi phút một lần, không đứng canh từng giây bên thùng rác.", "one_liner": "Không dựa vào TTL để chặn logic hết hạn chính xác từng giây; luôn lọc expiresAt > now khi đọc."},
+		{"id": "mgs10", "title": "Regex /^prefix/ vs /i & Collation", "core": "Chỉ /^prefix/ phân biệt hoa/thường mới dùng B-Tree range scan; /i hoặc /sub/ quét toàn bộ index.", "analogy": "Từ điển xếp theo A-Z hoa/thường: tìm 'Ng...' mở đúng trang N, còn tìm '*ng*' hoặc không phân biệt hoa/thường phải lật từ đầu.", "one_liner": "Tìm email/tên không phân biệt hoa/thường hãy tạo Index với collation: { locale: 'en', strength: 2 }."},
+		{"id": "mgs11", "title": "$text Index vs Atlas Search", "core": "$text index giới hạn 1 index/collection, có stemming nhưng không có fuzzy; Atlas Search dùng Lucene.", "analogy": "$text giống công cụ Ctrl+F có từ điển gốc từ; Atlas Search là cả bộ máy Google/Lucene thu nhỏ.", "one_liner": "Cần fuzzy typo, autocomplete, nhiều field search phức tạp thì dùng Atlas Search thay $text."},
+		{"id": "mgs12", "title": "Atomic Update vs Optimistic Lock", "core": "findOneAndUpdate({ qty: { $gte: n } }, { $inc: { qty: -n } }) chống oversell; OCC dùng version.", "analogy": "Đặt cọc trừ thẳng tại quầy (atomic) thay vì hỏi còn hàng không rồi mới điền phiếu nộp lại (race condition).", "one_liner": "1 document đơn lẻ đã atomic sẵn ở WiredTiger; chỉ dùng Multi-Doc Tx khi sửa nhiều document."},
+		{"id": "mgs13", "title": "WriteConflict & Deterministic Order", "core": "Multi-doc Tx dùng Snapshot Isolation: đụng cùng doc ném WriteConflict; sort ID tăng dần để giảm xung đột.", "analogy": "Hai người cùng vào kho lấy hàng: quy ước luôn đi từ kệ A -> kệ B thì không bao giờ đứng chặn nhau giữa lối.", "one_liner": "Luôn bọc tx trong withTransaction() để auto-retry TransientTransactionError và sort ID trước khi lock."},
 	],
 	"twists": [
 		{
@@ -294,6 +396,421 @@ SPEC = {
 			"code": "// Order document\n{ _id, userId, status: 'PAID', items: [{ productId, title, priceAtPurchase, qty }], total }",
 			"qa_q": "Khi nào nên dùng Multi-Document ACID Transaction trong MongoDB?",
 			"qa_a": "Chỉ dùng khi bắt buộc cập nhật đồng bộ nhiều document khác collection (như chuyển tiền giữa 2 ví). Còn 1 document đơn lẻ đã atomic sẵn ở MongoDB nên ưu tiên gom dữ liệu liên quan vào 1 document.",
+		},
+	],
+	"topic_drills": [
+		{
+			"id": "drill_esr_covered",
+			"title": "ESR Compound Index & Covered Query",
+			"summary": "Thứ tự Equality-Sort-Range, in-memory SORT 100MB, Covered Query (_id: 0) và explain('executionStats').",
+			"questions": [
+				{
+					"id": "mgd_esr_1",
+					"q": "Query dưới đây chạy chậm và thỉnh thoảng nổ lỗi 'Sort exceeded memory limit of 104857600 bytes'. Compound Index nào chuẩn ESR nhất?",
+					"code": "db.orders.find({ tenantId: 't1', total: { $gte: 500 } }).sort({ createdAt: -1 }).limit(20)",
+					"options": [
+						"{ tenantId: 1, createdAt: -1, total: 1 }",
+						"{ tenantId: 1, total: 1, createdAt: -1 }",
+						"{ createdAt: -1, tenantId: 1, total: 1 }",
+						"{ total: 1, createdAt: -1, tenantId: 1 }",
+					],
+					"answer": 0,
+					"explain": "Theo quy tắc ESR: Equality (tenantId) đứng đầu để thu hẹp nhánh B-Tree, Sort (createdAt: -1) đứng giữa để trả về sẵn thứ tự không tốn RAM sort, Range (total: $gte) đứng cuối.",
+				},
+				{
+					"id": "mgd_esr_2",
+					"q": "Đã tạo index { status: 1, createdAt: -1, amount: 1 }. Vì sao query sau vẫn báo totalDocsExamined > 0 thay vì Covered Query (0)?",
+					"code": "db.orders.find({ status: 'PAID', amount: { $gt: 100 } }, { createdAt: 1, amount: 1 }).sort({ createdAt: -1 })",
+					"options": [
+						"Projection mặc định vẫn trả về `_id`, mà `_id` không nằm trong Compound Index nên phải thêm `_id: 0`",
+						"Covered Query không hỗ trợ điều kiện Range `$gt`",
+						"Covered Query không hỗ trợ `.sort()`",
+						"MongoDB không hỗ trợ Covered Query trên collection có quá 1 triệu document",
+					],
+					"answer": 0,
+					"explain": "Mặc định MongoDB luôn trả về `_id`. Nếu `_id` không nằm trong index, engine bắt buộc phải fetch document gốc để lấy `_id` -> muốn `totalDocsExamined: 0` phải chỉ định `{ _id: 0, createdAt: 1, amount: 1 }`.",
+				},
+				{
+					"id": "mgd_esr_3",
+					"q": "Khi dùng `$in` với một danh sách nhỏ giá trị như `{ status: { $in: ['PAID', 'SHIPPED'] }, createdAt: { $gt: d } }` và `.sort({ createdAt: -1 })`, điều gì xảy ra với index `{ status: 1, createdAt: -1 }`?",
+					"options": [
+						"`$in` tạo nhiều nhánh Equality nên Mongo phải merge-sort các nhánh hoặc dùng `SORT` trên RAM nếu không tối ưu",
+						"`$in` luôn ép MongoDB chạy COLLSCAN 100% collection",
+						"Index `{ status: 1, createdAt: -1 }` không thể dùng cho `$in`",
+						"MongoDB tự động chuyển `$in` thành `$text` search",
+					],
+					"answer": 0,
+					"explain": "`$in` với nhiều giá trị tương đương nhiều Equality lookup riêng lẻ trên B-Tree; MongoDB có thể phải thực hiện in-memory SORT (hoặc IXSCAN nhiều nhánh) tuỳ selectivity và cardinality.",
+				},
+				{
+					"id": "mgd_esr_4",
+					"q": "Trong `explain('executionStats')`, cặp chỉ số nào chứng tỏ Index đang lọc cực kém dù vẫn thấy `stage: 'IXSCAN'`?",
+					"options": [
+						"`totalKeysExamined: 450000`, `totalDocsExamined: 450000`, `nReturned: 12`",
+						"`totalKeysExamined: 12`, `totalDocsExamined: 0`, `nReturned: 12`",
+						"`totalKeysExamined: 15`, `totalDocsExamined: 12`, `nReturned: 12`",
+						"`executionTimeMillis: 1`, `totalDocsExamined: 1`, `nReturned: 1`",
+					],
+					"answer": 0,
+					"explain": "IXSCAN không đồng nghĩa với nhanh! Nếu phải duyệt 450.000 keys/docs chỉ để trả về 12 docs, index đang đặt sai thứ tự cột hoặc thiếu điều kiện lọc có selectivity cao.",
+				},
+				{
+					"id": "mgd_esr_5",
+					"q": "Tại sao MongoDB từ chối tạo Compound Index `{ tags: 1, categories: 1 }` nếu cả `tags` và `categories` đều là Array trong cùng 1 document?",
+					"options": [
+						"Để tránh Cartesian explosion (tích Đề-các m*n index entries cho 1 document)",
+						"Vì BSON không cho phép 2 mảng trong cùng 1 document",
+						"Vì Multikey Index chỉ hỗ trợ kiểu số nguyên",
+						"Vì WiredTiger không nén được index chứa mảng",
+					],
+					"answer": 0,
+					"explain": "Nếu 1 doc có 100 tags và 100 categories, compound multikey sẽ tạo 10.000 entries chỉ cho 1 doc. MongoDB giới hạn tối đa 1 array field trong 1 Compound Index.",
+				},
+			],
+		},
+		{
+			"id": "drill_search_collation",
+			"title": "Full-Text Search, Regex & Collation",
+			"summary": "Bẫy regex /sub/ và /i, anchored prefix /^abc/, Collation strength: 2, $text vs Atlas Search.",
+			"questions": [
+				{
+					"id": "mgd_search_1",
+					"q": "Collection `users` có 10 triệu doc và đã đánh index `{ email: 1 }`. Query nào sau đây dùng được B-Tree Index Range Scan hiệu quả nhất?",
+					"code": "// A: /^alice@/\n// B: /^alice@/i\n// C: /alice/\n// D: /.*alice$/",
+					"options": [
+						"Query A: `db.users.find({ email: /^alice@/ })`",
+						"Query B: `db.users.find({ email: /^alice@/i })`",
+						"Query C: `db.users.find({ email: /alice/ })`",
+						"Query D: `db.users.find({ email: /.*alice$/ })`",
+					],
+					"answer": 0,
+					"explain": "Chỉ regex neo đầu (`^`) VÀ phân biệt hoa/thường (không có cờ `i`) mới khoanh vùng được range liên tục trên B-Tree. Cờ `/i` hoặc không neo đầu đều buộc quét toàn bộ index.",
+				},
+				{
+					"id": "mgd_search_2",
+					"q": "Bạn cần tìm `email` chính xác không phân biệt hoa/thường (`'Alice@Co.com' == 'alice@co.com'`) ở tốc độ O(log N) mà KHÔNG lưu thêm field `email_lower`. Cách chuẩn nhất?",
+					"options": [
+						"Tạo index với `collation: { locale: 'en', strength: 2 }` và truyền đúng collation đó vào `.find()`",
+						"Dùng regex `/^alice@co\\.com$/i` trên index `{ email: 1 }` thường",
+						"Tạo `$text` index trên `email`",
+						"Dùng `$where` với `toLowerCase()`",
+					],
+					"answer": 0,
+					"explain": "Collation `strength: 2` bỏ qua hoa/thường ở tầng B-Tree index. Lưu ý query bắt buộc phải truyền đúng `collation` khớp với định nghĩa index mới dùng được index đó.",
+				},
+				{
+					"id": "mgd_search_3",
+					"q": "Giới hạn kiến trúc nào của MongoDB native `$text` index thường khiến team phải chuyển sang Atlas Search (Lucene) hoặc Elasticsearch?",
+					"options": [
+						"Mỗi collection chỉ được tối đa 1 `$text` index và không hỗ trợ fuzzy/typo matching",
+						"`$text` index không hỗ trợ tiếng Anh stemming",
+						"`$text` index bắt buộc phải dùng Multi-document Transaction",
+						"`$text` index không thể dùng với `.limit()`",
+					],
+					"answer": 0,
+					"explain": "MongoDB chỉ cho phép 1 `$text` index duy nhất trên mỗi collection, không có fuzzy typo tolerance (`maxEdits`), không có n-gram autocomplete tốt như Lucene.",
+				},
+				{
+					"id": "mgd_search_4",
+					"q": "Trong `$text: { $search: '\"wiredtiger cache\" -mmap' }`, cú pháp dấu ngoặc kép và dấu `-` có ý nghĩa gì?",
+					"options": [
+						"Tìm chính xác cụm từ `'wiredtiger cache'` và loại trừ các document có chứa `'mmap'`",
+						"Tìm OR giữa `wiredtiger`, `cache`, `mmap`",
+						"Chạy regex case-insensitive cho cả cụm",
+						"Ép Atlas Search bỏ qua stop words",
+					],
+					"answer": 0,
+					"explain": "Trong `$text.$search`, ngoặc kép `\"...\"` biểu thị exact phrase match (AND theo đúng thứ tự từ), còn tiền tố `-word` là negation (loại trừ document chứa từ đó).",
+				},
+			],
+		},
+		{
+			"id": "drill_atomic_occ",
+			"title": "Oversell, Atomic Update & Optimistic Lock",
+			"summary": "Chống race condition Flash Sale, findOneAndUpdate, version-based OCC, vì sao 1 doc không cần Tx.",
+			"questions": [
+				{
+					"id": "mgd_atom_1",
+					"q": "Flash Sale còn `qty: 1`. Hai request đồng thời chạy `doc = findOne({ _id: sku })`, thấy `qty >= 1` rồi gọi `replaceOne({ _id: sku }, { ...doc, qty: doc.qty - 1 })`. Kết quả là gì?",
+					"options": [
+						"Cả 2 cùng thành công và ghi đè `qty: 0` -> Oversell bán 2 cái khi kho chỉ có 1 (Lost Update)",
+						"MongoDB tự động khoá doc khi `findOne()` nên request thứ 2 bị chặn",
+						"Request thứ 2 tự động nhận lỗi `DuplicateKey`",
+						"WiredTiger tự động trừ thành `qty: -1`",
+					],
+					"answer": 0,
+					"explain": "`findOne()` không giữ write lock cho tới `replaceOne()`. Hai thread cùng đọc `qty: 1` rồi cùng ghi `qty: 0` gây Lost Update / Oversell.",
+				},
+				{
+					"id": "mgd_atom_2",
+					"q": "Đoạn code nào giải quyết triệt để bài toán trừ kho Flash Sale trên 1 document SKU với hiệu năng cao nhất?",
+					"options": [
+						"`db.inv.findOneAndUpdate({ _id: sku, qty: { $gte: n } }, { $inc: { qty: -n } }, { returnDocument: 'after' })`",
+						"Bọc `findOne()` và `updateOne()` vào Multi-Document Transaction với `w: 1`",
+						"Dùng `updateOne({ _id: sku }, { $inc: { qty: -n } })` rồi kiểm tra nếu âm thì cộng trả lại",
+						"Thêm `sleep(10ms)` giữa `findOne` và `updateOne`",
+					],
+					"answer": 0,
+					"explain": "Thao tác trên 1 document đơn lẻ ở MongoDB luôn atomic. Đưa điều kiện `qty: { $gte: n }` vào filter của `findOneAndUpdate` sẽ khoá và trừ nguyên tử; nếu hết hàng trả về `null`.",
+				},
+				{
+					"id": "mgd_atom_3",
+					"q": "Khi nghiệp vụ phức tạp buộc phải đọc document về App Server để tính toán rồi mới ghi đè lại, cách triển khai Optimistic Concurrency Control (OCC) chuẩn là gì?",
+					"code": "// doc đọc về có version: 5",
+					"options": [
+						"Gửi `updateOne({ _id, version: 5 }, { $set: {...}, $inc: { version: 1 } })`; nếu `matchedCount === 0` thì retry",
+						"Dùng `updateOne({ _id }, { $set: {...}, $inc: { version: 1 } })` không cần lọc `version`",
+						"Đặt `readConcern: 'local'` trước khi đọc",
+						"Dùng `upsert: true` cho mọi lệnh update",
+					],
+					"answer": 0,
+					"explain": "Lọc theo `version: 5` trong filter và tăng `$inc: { version: 1 }` cùng lúc: nếu có thread khác đã sửa trước (version thành 6), `matchedCount` sẽ là 0 giúp app phát hiện xung đột và retry.",
+				},
+				{
+					"id": "mgd_atom_4",
+					"q": "Để xử lý idempotency khi Kafka giao trùng event `evt_99`, lệnh nào đảm bảo chỉ insert đúng 1 lần mà không dính race condition?",
+					"options": [
+						"Unique Index trên `eventId` + `updateOne({ eventId: 'evt_99' }, { $setOnInsert: { at: now } }, { upsert: true })`",
+						"`if (!(await findOne({ eventId: 'evt_99' }))) await insertOne(...)`",
+						"Dùng `findOneAndReplace` không có Unique Index",
+						"Kiểm tra trùng trong Redis TTL 5 giây trước khi gọi `insertOne`",
+					],
+					"answer": 0,
+					"explain": "Check-then-insert ở app luôn có cửa sổ race condition. Unique Index + `$setOnInsert` với `upsert: true` thực thi kiểm tra và chèn nguyên tử ngay tại storage engine.",
+				},
+			],
+		},
+		{
+			"id": "drill_tx_isolation",
+			"title": "Multi-Doc Tx, WriteConflict & Isolation",
+			"summary": "Snapshot Isolation, TransientTransactionError, withTransaction() retry và deterministic ordering.",
+			"questions": [
+				{
+					"id": "mgd_tx_1",
+					"q": "Trong MongoDB Multi-Document Transaction, khi Transaction A và Transaction B cùng cập nhật một document `wallets._id = 'W1'`, điều gì xảy ra?",
+					"options": [
+						"WiredTiger dùng Snapshot Isolation nên transaction đụng sau ném `WriteConflict` (`TransientTransactionError`) và abort",
+						"Transaction B tự động chờ Transaction A commit xong rồi chạy tiếp giống `SELECT FOR UPDATE`",
+						"Cả 2 cùng commit và ghi đè lên nhau (Last Write Wins)",
+						"MongoDB tự động chuyển sang `w: 0`",
+					],
+					"answer": 0,
+					"explain": "MongoDB không dùng pessimistic lock đợi lâu như SQL; dưới Snapshot Isolation, xung đột ghi trên cùng document sẽ abort 1 transaction với nhãn `TransientTransactionError`.",
+				},
+				{
+					"id": "mgd_tx_2",
+					"q": "Tại sao tài liệu MongoDB luôn khuyên dùng `session.withTransaction(async () => ...)` thay vì tự gọi `startTransaction()` / `commitTransaction()` thủ công?",
+					"options": [
+						"`withTransaction()` tự động retry khi gặp `TransientTransactionError` và `UnknownTransactionCommitResult`",
+						"`withTransaction()` bỏ qua giới hạn 60 giây của transaction",
+						"`withTransaction()` cho phép chạy transaction trên Standalone node không cần Replica Set",
+						"`withTransaction()` tự động tắt Oplog để tăng tốc",
+					],
+					"answer": 0,
+					"explain": "Driver helper `withTransaction()` tích hợp sẵn vòng lặp retry với backoff cho cả lỗi `TransientTransactionError` (WriteConflict) lẫn `UnknownTransactionCommitResult` (mạng chập chờn lúc commit).",
+				},
+				{
+					"id": "mgd_tx_3",
+					"q": "Khi một transaction cần trừ kho nhiều SKU cùng lúc (ví dụ `[skuB, skuA]`), làm sao giảm thiểu tỷ lệ `WriteConflict` / xung đột chéo giữa các request song song?",
+					"options": [
+						"Sắp xếp danh sách SKU theo thứ tự tăng dần (`[skuA, skuB]`) trước khi update trong transaction",
+						"Dùng `ordered: false` bên trong `bulkWrite`",
+						"Đổi `readConcern` sang `'available'`",
+						"Tăng `transactionLifetimeLimitSeconds` lên 3600s",
+					],
+					"answer": 0,
+					"explain": "Deterministic document ordering (sort IDs tăng dần) đảm bảo mọi transaction chạm cùng tập tài nguyên theo một chiều cố định, tránh xung đột vòng tròn và giảm hẳn retry.",
+				},
+				{
+					"id": "mgd_tx_4",
+					"q": "Độ trễ và chi phí lớn nhất khi lạm dụng Multi-Document Transaction quá 60 giây hoặc sửa hàng chục nghìn document trong 1 Tx là gì?",
+					"options": [
+						"Giữ WiredTiger cache snapshot cũ gây phình RAM/cache pressure và quá 60s sẽ bị server tự động abort",
+						"Collection tự động chuyển thành Capped Collection",
+						"TTL Index ngừng hoạt động vĩnh viễn",
+						"ObjectId bị reset counter về 0",
+					],
+					"answer": 0,
+					"explain": "Transaction mở lâu buộc WiredTiger phải giữ lại các bản ghi lịch sử (history store) phục vụ Snapshot Isolation, làm phình cache và dễ chạm trần `transactionLifetimeLimitSeconds` (60s).",
+				},
+			],
+		},
+		{
+			"id": "drill_partial_ttl_schema",
+			"title": "Partial, Sparse, TTL & Schema Validation",
+			"summary": "Bẫy null của sparse: true, tiết kiệm RAM với Partial Index, TTL 60s jitter và $jsonSchema.",
+			"questions": [
+				{
+					"id": "mgd_idx_1",
+					"q": "Tạo `db.users.createIndex({ phone: 1 }, { unique: true, sparse: true })`. Khi insert 2 user đều có `{ phone: null }`, chuyện gì xảy ra?",
+					"options": [
+						"User thứ 2 bị lỗi `E11000 duplicate key error` vì `sparse: true` VẪN đánh index giá trị `null`",
+						"Cả 2 đều insert thành công vì `sparse` bỏ qua `null`",
+						"MongoDB tự động xoá field `phone` của user thứ 2",
+						"Index tự động chuyển thành Partial Index",
+					],
+					"answer": 0,
+					"explain": "Đây là bẫy kinh điển: `sparse: true` chỉ bỏ qua document KHÔNG CÓ field `phone`, còn nếu có `phone: null` thì vẫn đưa vào index và đụng Unique!",
+				},
+				{
+					"id": "mgd_idx_2",
+					"q": "Cách khắc phục chuẩn cho bài toán Unique trên field optional (cho phép thiếu field HOẶC `null`, chỉ duy nhất khi là string khác rỗng)?",
+					"options": [
+						"`createIndex({ phone: 1 }, { unique: true, partialFilterExpression: { phone: { $type: 'string' } } })`",
+						"`createIndex({ phone: 1 }, { unique: true, background: true })`",
+						"`createIndex({ phone: 'hashed' }, { unique: true })`",
+						"`createIndex({ phone: 1 }, { sparse: true })`",
+					],
+					"answer": 0,
+					"explain": "`partialFilterExpression: { phone: { $type: 'string' } }` chỉ index những document có `phone` thực sự là string, bỏ qua cả trường hợp thiếu field lẫn `null`.",
+				},
+				{
+					"id": "mgd_idx_3",
+					"q": "TTL Index `expireAfterSeconds: 60` trên `otp_codes` vừa tạo xong. Vì sao ở giây thứ 75 sau khi tạo, query `findOne()` vẫn đôi khi thấy OTP chưa bị xoá?",
+					"options": [
+						"TTL background thread chỉ chạy định kỳ mỗi 60 giây (có jitter 0–60s), nên luôn phải lọc thêm `expiresAt > new Date()` khi đọc",
+						"TTL Index chỉ chạy trên Secondary node",
+						"TTL Index chỉ hoạt động khi document có kích thước > 1MB",
+						"TTL Index yêu cầu `expireAfterSeconds` tối thiểu là 3600",
+					],
+					"answer": 0,
+					"explain": "TTL monitor thread thức dậy mỗi 60 giây một lần để quét và xoá. Nếu vừa lỡ nhịp hoặc disk đang bận, document hết hạn có thể tồn tại thêm 60s+.",
+				},
+				{
+					"id": "mgd_idx_4",
+					"q": "Collection `orders` không bật `$jsonSchema`. Một bug đẩy `'amount': '25000'` (string) thay vì `25000` (int). Khi chạy `$group: { _id: null, total: { $sum: '$amount' } }`, MongoDB xử lý thế nào?",
+					"options": [
+						"Âm thầm bỏ qua các giá trị string (coi như 0) khiến báo cáo doanh thu bị thiếu tiền mà không báo lỗi",
+						"Tự động ép kiểu string `'25000'` sang số `25000`",
+						"Ném lỗi `TypeError` ngay lập tức và dừng pipeline",
+						"Xoá document bị sai kiểu dữ liệu",
+					],
+					"answer": 0,
+					"explain": "`$sum` trong Aggregation âm thầm bỏ qua mọi giá trị không phải số (string, null, object). Bật `$jsonSchema` validator ở tầng DB giúp chặn dữ liệu bẩn ngay lúc ghi.",
+				},
+			],
+		},
+		{
+			"id": "drill_agg_lookup",
+			"title": "Aggregation Pipeline & $lookup",
+			"summary": "Thứ tự stage tối ưu ($match/$sort đầu), bẫy $unwind mảng lớn, $lookup index và 100MB stage limit.",
+			"questions": [
+				{
+					"id": "mgd_agg_1",
+					"q": "Pipeline nào tận dụng được B-Tree Index và giảm tối đa lượng RAM tiêu thụ giữa các stage?",
+					"options": [
+						"`$match -> $sort -> $limit -> $lookup -> $project`",
+						"`$lookup -> $unwind -> $match -> $sort -> $limit`",
+						"`$unwind -> $group -> $match -> $sort`",
+						"`$project -> $lookup -> $match -> $limit`",
+					],
+					"answer": 0,
+					"explain": "Đặt `$match` + `$sort` + `$limit` lên đầu để dùng Index lọc và cắt tập kết quả xuống chỉ còn N document trước khi thực hiện `$lookup` (join) đắt đỏ.",
+				},
+				{
+					"id": "mgd_agg_2",
+					"q": "Khi dùng `{ $lookup: { from: 'reviews', localField: '_id', foreignField: 'productId', as: 'reviews' } }` trên collection `reviews` 20 triệu doc, điều gì bắt buộc phải có để tránh sập DB?",
+					"options": [
+						"Phải có Index trên `reviews.productId` (`foreignField`), nếu không mỗi doc cha sẽ kích hoạt 1 lần COLLSCAN trên `reviews`",
+						"Phải tạo `$text` index trên `reviews._id`",
+						"Phải đặt `allowDiskUse: false`",
+						"Phải bật Sharding trên cả 2 collection",
+					],
+					"answer": 0,
+					"explain": "`$lookup` thực chất chạy truy vấn sang collection đích cho từng document đầu vào; thiếu index ở `foreignField` biến phép join thành O(N * M) COLLSCAN.",
+				},
+				{
+					"id": "mgd_agg_3",
+					"q": "Một `$lookup` gom toàn bộ `reviews` của 1 sản phẩm hot (50.000 reviews) vào mảng `as: 'reviews'` bị crash. Nguyên nhân là gì?",
+					"options": [
+						"Document kết quả trung gian của `$lookup` vượt quá giới hạn cứng 16MB BSON",
+						"`$lookup` chỉ trả về tối đa 100 phần tử",
+						"MongoDB cấm `$lookup` với collection có nhiều hơn 1 triệu doc",
+						"WiredTiger không hỗ trợ mảng trong Aggregation",
+					],
+					"answer": 0,
+					"explain": "Mọi document đi qua các stage Aggregation (trước khi `$unwind`) vẫn bị giới hạn 16MB BSON. Hãy dùng `$lookup` dạng `pipeline` có `$sort` + `$limit` bên trong để chỉ lấy top N.",
+				},
+				{
+					"id": "mgd_agg_4",
+					"q": "Sự khác biệt giữa `allowDiskUse: true` và tối ưu Index ESR khi gặp lỗi `Sort exceeded memory limit of 104857600 bytes`?",
+					"options": [
+						"`allowDiskUse: true` đổ dữ liệu sort ra đĩa (chậm và tốn IOPS, chỉ hợp report nền); sửa ESR Index giúp loại bỏ bước sort khỏi RAM hoàn toàn",
+						"`allowDiskUse: true` tăng RAM của WiredTiger lên gấp đôi",
+						"Hai cách cho tốc độ p99 tương đương nhau trên API realtime",
+						"Index ESR không hoạt động trong Aggregation Pipeline",
+					],
+					"answer": 0,
+					"explain": "API realtime phục vụ user tuyệt đối không chữa cháy bằng `allowDiskUse: true` vì Disk IOPS sẽ bão hòa khi có traffic đồng thời; phải sửa ESR Index ở `$match` + `$sort` đầu pipeline.",
+				},
+			],
+		},
+		{
+			"id": "drill_shard_cdc",
+			"title": "Sharding, Hot Shard & Change Streams / Outbox",
+			"summary": "Monotonic hotspot, Scatter-Gather, Jumbo Chunk, reshardCollection (5.0+), Change Streams + Outbox.",
+			"questions": [
+				{
+					"id": "mgd_shd_1",
+					"q": "Cluster 8 shards dùng Ranged Shard Key `{ createdAt: 1 }` cho collection `events`. Vì sao Shard-8 luôn 100% CPU còn Shard 1–7 gần như rảnh?",
+					"options": [
+						"`createdAt` tăng đơn điệu nên 100% bản ghi mới rơi vào chunk cuối cùng nằm trên Shard-8 (Monotonic Hotspot)",
+						"Do `mongos` chỉ kết nối tới 1 shard duy nhất",
+						"Do Replica Set của Shard-8 có `w: 'majority'`",
+						"Do Balancer bị lỗi khi dùng kiểu Date",
+					],
+					"answer": 0,
+					"explain": "Trong Ranged Sharding, giá trị tăng dần theo thời gian (`createdAt` hoặc `ObjectId`) luôn nằm ở range lớn nhất `[max, MaxKey)` trên 1 shard duy nhất -> dồn toàn bộ write vào 1 máy.",
+				},
+				{
+					"id": "mgd_shd_2",
+					"q": "Collection `orders` được shard theo `{ _id: 'hashed' }`. Khi API chạy `db.orders.find({ tenantId: 'T1', status: 'PAID' })`, `mongos` thực thi thế nào?",
+					"options": [
+						"Scatter-Gather: `mongos` phải gửi query tới TẤT CẢ các shard rồi gộp kết quả lại vì filter không chứa Shard Key `_id`",
+						"`mongos` tự đoán được shard chứa `tenantId: 'T1'`",
+						"Chỉ hỏi duy nhất Primary Shard",
+						"MongoDB trả về lỗi không cho phép query thiếu Shard Key",
+					],
+					"answer": 0,
+					"explain": "Query thiếu Shard Key (hoặc thiếu prefix của Compound Shard Key) buộc `mongos` phải thực hiện Scatter-Gather lên toàn cụm, làm tăng tail latency khi scale số shard.",
+				},
+				{
+					"id": "mgd_shd_3",
+					"q": "Trong Compound Shard Key `{ tenantId: 1, _id: 'hashed' }`, trường `tenantId` có vai trò gì?",
+					"options": [
+						"Giúp các query có `tenantId` định tuyến đúng shard (targeted query), trong khi `_id: 'hashed'` chia đều tải nếu 1 tenant quá lớn",
+						"Ép mọi dữ liệu của 1 tenant chỉ được nằm trên đúng 1 chunk không bao giờ tách",
+						"Thay thế hoàn toàn nhu cầu đánh index trên `tenantId`",
+						"Tắt tính năng Balancer của MongoDB",
+					],
+					"answer": 0,
+					"explain": "Compound Shard Key `{ tenantId: 1, _id: 'hashed' }` kết hợp được Targeted Query (khi lọc theo `tenantId`) và phân tán write đều nhờ phần đuôi hashed.",
+				},
+				{
+					"id": "mgd_shd_4",
+					"q": "Khi dùng Change Streams (`collection.watch()`) để đồng bộ đơn hàng sang Kafka, làm sao không bị mất sự kiện nếu service Consumer bị restart 2 phút?",
+					"options": [
+						"Lưu lại `_id` (`resumeToken`) của mỗi event đã xử lý xong và truyền `resumeAfter: lastToken` khi gọi `watch()` lại",
+						"Dùng `skip()` dựa trên số lượng message đã đọc",
+						"Bật `w: 0` trên Producer",
+						"Change Streams tự động nhớ vị trí đọc của từng client trên MongoDB Server",
+					],
+					"answer": 0,
+					"explain": "MongoDB Server không lưu offset của client Change Streams. Client phải tự lưu `resumeToken` (và đảm bảo Oplog retention window đủ dài hơn thời gian downtime) để `resumeAfter` khi khởi động lại.",
+				},
+				{
+					"id": "mgd_shd_5",
+					"q": "Vì sao trong hệ thống tài chính cực kỳ chặt chẽ, đôi khi người ta vẫn kết hợp Outbox Pattern (ghi `outbox_events` trong cùng Multi-Doc Tx) thay vì chỉ `watch()` thẳng collection `orders`?",
+					"options": [
+						"Outbox lưu payload sự kiện miền (domain event) sạch, bất biến và gắn nguyên tử với transaction nghiệp vụ, tránh phụ thuộc cấu trúc document nội bộ của `orders`",
+						"Vì Change Streams không hoạt động trên Replica Set",
+						"Vì Change Streams chỉ hỗ trợ lệnh `insert`, không hỗ trợ `update`",
+						"Vì Outbox không cần Oplog khi dùng với Change Streams",
+					],
+					"answer": 0,
+					"explain": "Ghi `outbox_events` trong cùng Transaction với `orders` rồi dùng Change Streams (hoặc CDC) đọc từ `outbox_events` giúp tách biệt domain event contract khỏi schema nội bộ và đảm bảo atomicity.",
+				},
+			],
 		},
 	],
 	"quizzes": [
