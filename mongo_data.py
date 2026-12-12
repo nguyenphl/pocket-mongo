@@ -798,7 +798,7 @@ SPEC = {
 			"id": "drill_partial_ttl_schema",
 			"topic": "Index, ESR & Explain",
 			"title": "Partial, Sparse, TTL & Schema Validation",
-			"summary": "Bẫy null của sparse: true, tiết kiệm RAM với Partial Index, TTL 60s jitter và $jsonSchema.",
+			"summary": "Bẫy null của sparse: true, Partial Index nhỏ hơn index đầy đủ, TTL 60s jitter và $jsonSchema.",
 			"questions": [
 				{
 					"id": "mgd_idx_1",
@@ -1316,7 +1316,7 @@ SPEC = {
 		},
 		{
 			"id": "iv_schema_migration",
-			"topic": "Ops, TTL & Data Lifecycle",
+			"topic": "Schema Design & Modeling",
 			"q": "Làm sao tiến hoá schema (schema migration) cho collection 50 triệu document trên MongoDB mà không downtime?",
 			"rubric": [
 				("Gắn schemaVersion trên document", ["schemaversion", "schema version", "version field", "phiên bản schema"]),
@@ -1417,7 +1417,7 @@ SPEC = {
 		{"kind": "FACT", "title": "skip(100000) cũng chậm như OFFSET SQL", "body": "db.orders.find().skip(100000).limit(20) vẫn phải duyệt qua 100.000 index keys rồi vứt bỏ.", "tip": "Phân trang sâu hãy dùng Range-based pagination: find({ _id: { $lt: lastId } }).sort({ _id: -1 }).limit(20)."},
 		{"kind": "TIP", "title": "Covered Query với Projection", "body": "Nếu mọi field trong filter VÀ projection đều nằm trong Index (kể cả ẩn _id: 0), MongoDB trả kết quả ngay từ Index mà không đọc document gốc!", "tip": "Luôn thêm { _id: 0 } nếu không cần _id để đạt Covered Query (totalDocsExamined = 0)."},
 		{"kind": "FACT", "title": "WiredTiger cache mặc định lấy 50% RAM trống", "body": "WiredTiger giữ working set (index + hot documents) trong RAM (mặc định ~50% of (RAM - 1GB)). Khi working set vượt RAM, disk I/O tăng vọt làm latency dựng đứng.", "tip": "Theo dõi page faults và giữ kích thước tất cả Index nằm gọn trong WiredTiger cache."},
-		{"kind": "TIP", "title": "Partial Index tiết kiệm tới 80% RAM", "body": "Nếu 95% đơn hàng là COMPLETED và app chỉ hay quét đơn PENDING, đánh Partial Index với partialFilterExpression: { status: 'PENDING' }.", "tip": "Partial Index vừa nhỏ hơn nhiều, vừa giảm chi phí cập nhật index khi ghi."},
+		{"kind": "TIP", "title": "Partial Index chỉ đánh index phần document cần truy vấn", "body": "Ví dụ minh hoạ: nếu phần lớn đơn hàng (giả sử 95%) là COMPLETED và app chỉ hay quét đơn PENDING, đánh Partial Index với partialFilterExpression: { status: 'PENDING' } thì index chỉ chứa phần nhỏ còn lại, nhỏ hơn index đầy đủ tương ứng.", "tip": "Partial Index vừa nhỏ hơn nhiều, vừa giảm chi phí cập nhật index khi ghi."},
 		{"kind": "FACT", "title": "reshardCollection từ MongoDB 5.0+", "body": "Trước đây chọn sai Shard Key là 'án tử' phải dump/restore toàn cụm. Từ MongoDB 5.0+, lệnh `db.adminCommand({ reshardCollection: ..., key: ... })` cho phép đổi Shard Key trực tuyến không downtime!", "tip": "Nắm câu này khi phỏng vấn về Sharding để ghi điểm kiến thức cập nhật."},
 		{"kind": "TIP", "title": "allowDiskUse(true) cho Aggregation nặng", "body": "Mỗi stage trong Aggregation Pipeline cũng bị giới hạn 100MB RAM. Nếu chạy báo cáo lớn thỉnh thoảng vượt 100MB, thêm `{ allowDiskUse: true }` (nhưng đừng dùng thay cho việc sửa Index ESR!).", "tip": "Phân biệt rõ: report chạy nền dùng allowDiskUse(true); API realtime bắt buộc sửa ESR Index."},
 	],
@@ -1845,3 +1845,16 @@ from mongo_labs import LABS as _LABS  # noqa: E402
 
 SPEC["deeps"] = SPEC["deeps"] + _EXTRA_DEEPS
 SPEC["labs"] = _LABS
+
+import mongo_extra as _x  # noqa: E402
+
+SPEC["lessons"] = SPEC["lessons"] + _x.LESSONS
+SPEC["shorts"] = SPEC["shorts"] + _x.SHORTS
+SPEC["facts"] = SPEC["facts"] + _x.FACTS
+SPEC["quizzes"] = SPEC["quizzes"] + _x.QUIZZES
+SPEC["twists"] = SPEC["twists"] + _x.TWISTS
+SPEC["whynots"] = SPEC["whynots"] + _x.WHYNOTS
+SPEC["interviews"] = SPEC["interviews"] + _x.INTERVIEWS
+SPEC["topic_drills"] = SPEC["topic_drills"] + _x.DRILLS
+SPEC["deeps"] = SPEC["deeps"] + _x.DEEPS
+SPEC["labs"] = SPEC["labs"] + _x.LABS
